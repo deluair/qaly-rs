@@ -234,6 +234,77 @@ fn main() -> QalyResult<()> {
 
 *(For a runnable end-to-end call to `fit_aldvmm` and `predict_aldvmm`, see [`crates/qaly-cli/src/main.rs`](crates/qaly-cli/src/main.rs) and [`crates/qaly-core/tests/integration_tests.rs`](crates/qaly-core/tests/integration_tests.rs).)*
 
+### Zero-Dependency Wrappers for Python, R, and Stata
+
+Economics and health-economics users can invoke the compiled `qaly` binary (`cargo build --release`) directly from Python, R, or Stata with zero additional Rust crates or compilation toolchains. Each wrapper auto-discovers `qaly` from `QALY_BIN`, `CARGO_TARGET_DIR`, `./target/release/qaly`, or `PATH`, marshals in-memory data via temporary CSV/JSON at full IEEE-754 double precision, and returns native objects.
+
+#### Python ([`wrappers/python/qaly_py.py`](wrappers/python/qaly_py.py))
+
+Requires only the Python standard library and `numpy` (`pandas.DataFrame` inputs are also accepted via duck typing). Returns typed dataclasses (`AldvmmResult`, `DalyResult`, `Eq5dResult`) backed by `numpy.ndarray` (`float64`).
+
+```python
+from wrappers.python.qaly_py import compute_daly, fit_aldvmm, score_eq5d, summarize_eq5d
+
+# Single-state and batch EQ-5D-5L scoring
+u = score_eq5d(21231, country="us")        # 0.738
+eq = summarize_eq5d([11111, 21231, 55555]) # eq.means -> NumPy array [US, UK, DE]
+
+# 3-component ALDVMM MLE from CSV or directly from NumPy arrays: fit_aldvmm(y, X, W)
+fit = fit_aldvmm(csv_path="benchmarks/data/parity.csv", components=3, restarts=5, threads=4)
+print(fit.summary())
+# fit.theta, fit.betas, fit.deltas, fit.std_errors_sandwich_dof -> np.ndarray
+
+# GBD 20x50 DALY + Monte Carlo 95% UIs
+daly = compute_daly(csv_path="benchmarks/data/daly_20x50.csv", draws=1000, threads=4)
+```
+
+Run built-in doctests or the end-to-end example:
+
+```bash
+python3 -m doctest -v wrappers/python/qaly_py.py
+python3 wrappers/python/qaly_py.py
+```
+
+#### R ([`wrappers/r/qaly.R`](wrappers/r/qaly.R))
+
+Uses `data.table::fwrite` for fast CSV marshaling and includes an embedded base-R RFC 8259 JSON parser (using `jsonlite` when available, zero extra CRAN installs required). Returns tidy S3 lists and `data.frame`s (`coefficients`, `glance`, `by_cause`, `monte_carlo`).
+
+```r
+source("wrappers/r/qaly.R")
+
+qaly_score(21231, country = "us")  # 0.738
+df <- data.table::fread("benchmarks/data/parity.csv")
+fit <- qaly_aldvmm(df, y = "y", x = c("x1", "x2", "x3"), w = c("w1", "w2"),
+                   components = 3L, restarts = 5L, threads = 4L)
+print(fit)            # tidy coefficient table
+head(fit$coefficients) # data.frame with Hessian, sandwich, and DOF-sandwich SEs
+
+daly_df <- data.table::fread("benchmarks/data/daly_20x50.csv")
+daly <- qaly_daly(daly_df, draws = 1000L, threads = 4L)
+head(daly$by_cause)
+```
+
+#### Stata ([`wrappers/stata/qaly.ado`](wrappers/stata/qaly.ado))
+
+Drop `wrappers/stata` onto your `adopath` (zero SSC packages required; JSON parsing runs in built-in Mata). Marshals the active estimation sample via `export delimited` + `shell` and posts standard `e()` estimation results for ALDVMM (compatible with `ereturn display`, `_b[]`, `_se[]`) and `r()` scalars/matrices for DALY and EQ-5D-5L.
+
+```stata
+adopath ++ "wrappers/stata"
+
+* 1. ALDVMM MLE -> posts e(b), e(V), e(ll), e(aic), e(bic), e(betas), e(sigmas), e(deltas), e(se_sandwich_dof)
+import delimited "benchmarks/data/parity.csv", clear
+qaly y x1 x2 x3, prob(w1 w2) components(3) country(us) restarts(5) threads(4)
+ereturn list
+
+* 2. GBD DALY + Monte Carlo UIs -> posts r(total_yll), r(total_yld), r(total_daly), r(daly_ui_lower_95), r(by_cause)
+import delimited "benchmarks/data/daly_20x50.csv", clear
+qaly, mode(daly) draws(1000) threads(4)
+return list
+
+* 3. EQ-5D-5L single-state score & batch summary -> posts r(utility) / r(us_mean), r(uk_mean), r(de_mean)
+qaly, mode(score) state(21231) country(us)
+```
+
 ---
 
 ## Numerical Parity & Verification
@@ -304,6 +375,10 @@ qaly-rs/
 ├── crates/
 │   ├── qaly-core/              # Pure std library: eq5d, aldvmm, gbd, linalg, rng, io, error
 │   └── qaly-cli/               # Zero-dep CLI binary `qaly` (estimate, parity, bench, demo, ...)
+├── wrappers/
+│   ├── python/qaly_py.py       # Zero-extra-crate Python/NumPy wrapper + doctests
+│   ├── r/qaly.R                # Tidy R wrapper using data.table::fwrite + base JSON fallback
+│   └── stata/qaly.ado          # Stata e()/r() wrapper via temporary CSV, shell, and Mata
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete derivations, tariff tables, edge cases, complexity
 │   ├── DATA_PROVENANCE.md      # CDC USALEEP & PLACES/ACS schemas, row counts, citations
