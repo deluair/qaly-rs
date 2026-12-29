@@ -4,7 +4,41 @@
 //! Uses `SplitMix64` for seed expansion and `Xoshiro256++` / `Xoshiro256**` for high-quality,
 //! statistically independent per-draw substreams safe across `std::thread::scope` worker threads.
 
+use std::sync::OnceLock;
+
 use crate::error::{QalyError, QalyResult};
+
+const ZIG_LAYERS: usize = 256;
+const ZIG_R: f64 = 3.654_152_885_361_009_2;
+const ZIG_V: f64 = 4.928_673_233_974_648e-3;
+
+struct NormalZiggurat {
+    x: [f64; ZIG_LAYERS + 1],
+    f: [f64; ZIG_LAYERS + 1],
+    df: [f64; ZIG_LAYERS],
+}
+
+fn normal_ziggurat() -> &'static NormalZiggurat {
+    static TABLE: OnceLock<NormalZiggurat> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut x = [0.0_f64; ZIG_LAYERS + 1];
+        let mut f = [0.0_f64; ZIG_LAYERS + 1];
+        let mut df = [0.0_f64; ZIG_LAYERS];
+        f[1] = (-0.5 * ZIG_R * ZIG_R).exp();
+        x[0] = ZIG_V / f[1];
+        x[1] = ZIG_R;
+        for i in 2..ZIG_LAYERS {
+            f[i] = f[i - 1] + ZIG_V / x[i - 1];
+            x[i] = (-2.0 * f[i].ln()).sqrt();
+        }
+        f[ZIG_LAYERS] = 1.0;
+        x[ZIG_LAYERS] = 0.0;
+        for i in 0..ZIG_LAYERS {
+            df[i] = f[i + 1] - f[i];
+        }
+        NormalZiggurat { x, f, df }
+    })
+}
 
 /// SplitMix64 generator used to deterministically expand 64-bit seeds into full
 /// `Xoshiro256` states and thread-independent substream keys.
@@ -35,7 +69,6 @@ impl SplitMix64 {
 #[derive(Debug, Clone)]
 pub struct Xoshiro256PlusPlus {
     s: [u64; 4],
-    cached_normal: Option<f64>,
 }
 
 impl Xoshiro256PlusPlus {
@@ -46,10 +79,7 @@ impl Xoshiro256PlusPlus {
         if s == [0; 4] {
             s[0] = 0x9E37_79B9_7F4A_7C15;
         }
-        Self {
-            s,
-            cached_normal: None,
-        }
+        Self { s }
     }
 
     /// Creates a deterministic substream keyed by `(master_seed, stream_index)`.
@@ -102,18 +132,38 @@ impl Xoshiro256PlusPlus {
         self.next_f64() < p
     }
 
-    /// Draws a standard normal `N(0, 1)` variate via Box–Muller transform.
+    /// Draws a standard normal `N(0, 1)` variate via the exact 256-layer Ziggurat algorithm
+    /// (Marsaglia & Tsang, 2000; Doornik, 2005 disjoint layer/sign/mantissa bits).
+    ///
+    /// Takes the zero-transcendental fast path 98.5% of the time (no `sin`/`cos`/`ln`/`sqrt`).
     #[inline]
     pub fn next_standard_normal(&mut self) -> f64 {
-        if let Some(z) = self.cached_normal.take() {
-            return z;
+        let tab = normal_ziggurat();
+        const INV_2POW53: f64 = 1.0 / ((1_u64 << 53) as f64);
+        const INV_R: f64 = 1.0 / ZIG_R;
+        loop {
+            let u = self.next_u64();
+            let i = (u & 0xFF) as usize;
+            let sign = if (u & 0x100) != 0 { -1.0 } else { 1.0 };
+            let m = ((u >> 11) as f64) * INV_2POW53;
+            let x = m * tab.x[i];
+            if x < tab.x[i + 1] {
+                return sign * x;
+            }
+            if i == 0 {
+                // Exact Marsaglia tail sampler for |Z| >= ZIG_R.
+                loop {
+                    let xx = -self.next_open01().ln() * INV_R;
+                    let yy = -self.next_open01().ln();
+                    if yy + yy > xx * xx {
+                        return sign * (ZIG_R + xx);
+                    }
+                }
+            }
+            if tab.f[i] + self.next_f64() * tab.df[i] < (-0.5 * x * x).exp() {
+                return sign * x;
+            }
         }
-        let u1 = self.next_open01();
-        let u2 = self.next_f64();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = 2.0 * std::f64::consts::PI * u2;
-        self.cached_normal = Some(r * theta.sin());
-        r * theta.cos()
     }
 
     /// Draws a unit-scale `Gamma(shape, 1)` variate using precomputed Marsaglia–Tsang

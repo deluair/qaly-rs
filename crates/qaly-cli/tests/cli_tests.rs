@@ -227,6 +227,11 @@ fn test_cli_bench_succeeds_and_reports_timings() {
     assert!(stdout.contains("\"cold_ms\":"));
     assert!(stdout.contains("\"warm_median_ms\":"));
     assert!(stdout.contains("\"median_ms\":"));
+    assert!(stdout.contains("\"scale_ms_median\":"));
+    assert!(stdout.contains("\"threads_scaling\":"));
+    assert!(stdout.contains("\"threads_1_ms\":"));
+    assert!(stdout.contains("\"threads_n_ms\":"));
+    assert!(stdout.contains("\"speedup_x\":"));
     assert!(stdout.contains("\"key_estimates\":"));
     let written = fs::read_to_string(&out_json).expect("read bench json");
     assert!(written.contains("\"warm_runs_ms\":"));

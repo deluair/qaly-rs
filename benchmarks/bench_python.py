@@ -1144,6 +1144,8 @@ def main() -> None:
         results["real_places"] = run_real_places_benchmark(places_path, n_draws=10_000, runs=3)
 
     results["peak_rss_mb"] = peak_rss_mb()
+    results["scale_ms_median"] = float(results["scale_aldvmm"]["median_ms"])
+    results["scale_n"] = int(results["scale_aldvmm"]["fit"]["n_obs"])
 
     OUT_PATH.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     summary = {
@@ -1151,6 +1153,7 @@ def main() -> None:
         "peak_rss_mb": results["peak_rss_mb"],
         "parity_aldvmm_ms": results["parity_aldvmm"]["median_ms"],
         "parity_aldvmm_ll": results["parity_aldvmm"]["fit"]["log_likelihood"],
+        "scale_ms_median": results["scale_ms_median"],
         "scale_aldvmm_median_ms": results["scale_aldvmm"]["median_ms"],
         "scale_aldvmm_ll": results["scale_aldvmm"]["fit"]["log_likelihood"],
         "daly_20x50_mc_median_ms": results.get("daly_20x50", {}).get("median_ms"),

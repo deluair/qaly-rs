@@ -14,9 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{QalyError, QalyResult};
-use crate::linalg::{
-    quantile_type7_sorted, scale_slice_unrolled4, NeumaierSum, WelfordAccumulator,
-};
+use crate::linalg::{scale_slice_unrolled4, summary_mean_sd_ui95_unsorted, NeumaierSum};
 use crate::rng::{PrecomputedMomentBeta, PrecomputedMomentGamma, Xoshiro256PlusPlus};
 
 /// Exact GBD 2010 standard reference life table knots `(exact_age_x, e_star_x)` from
@@ -887,6 +885,7 @@ fn apply_age_comorbidity_ws(
     dws: &[f64],
     method: ComorbidityMethod,
     age_seed: u64,
+    use_exact_log: bool,
     yld_out: &mut [f64],
     sim_accum: &mut [f64],
     sim_active: &mut Vec<usize>,
@@ -910,20 +909,47 @@ fn apply_age_comorbidity_ws(
             Ok(1.0)
         }
         ComorbidityMethod::AnalyticalMultiplicative => {
-            let mut log_surv = NeumaierSum::new();
-            let mut hit_one = false;
-            for &raw_w in &yld_out[..m] {
-                let prod = raw_w.clamp(0.0, 1.0);
-                if prod >= 1.0 {
-                    hit_one = true;
-                    break;
+            let dw_comb = if use_exact_log {
+                let mut log_surv = NeumaierSum::new();
+                let mut hit_one = false;
+                for &raw_w in &yld_out[..m] {
+                    let prod = raw_w.clamp(0.0, 1.0);
+                    if prod >= 1.0 {
+                        hit_one = true;
+                        break;
+                    }
+                    log_surv.add((-prod).ln_1p());
                 }
-                log_surv.add((-prod).ln_1p());
-            }
-            let dw_comb = if hit_one {
-                1.0
+                if hit_one {
+                    1.0
+                } else {
+                    (-log_surv.total().exp_m1()).clamp(0.0, 1.0)
+                }
             } else {
-                (-log_surv.total().exp_m1()).clamp(0.0, 1.0)
+                // Fast cancellation-safe multiplicative survival product inside MC loops:
+                // avoids m ln_1p() + exp_m1() calls per age-draw while staying < 1e-15 relative.
+                let mut surv = 1.0_f64;
+                let mut hit_one = false;
+                for &raw_w in &yld_out[..m] {
+                    let prod = raw_w.clamp(0.0, 1.0);
+                    if prod >= 1.0 {
+                        hit_one = true;
+                        break;
+                    }
+                    surv *= 1.0 - prod;
+                }
+                if hit_one {
+                    1.0
+                } else if s_raw_tot >= 1e-4 && surv >= 1e-12 {
+                    (1.0 - surv).clamp(0.0, 1.0)
+                } else {
+                    let mut log_surv = NeumaierSum::new();
+                    for &raw_w in &yld_out[..m] {
+                        let prod = raw_w.clamp(0.0, 1.0);
+                        log_surv.add((-prod).ln_1p());
+                    }
+                    (-log_surv.total().exp_m1()).clamp(0.0, 1.0)
+                }
             };
             let kappa = (dw_comb / s_raw_tot).clamp(0.0, 1.0);
             scale_slice_unrolled4(population * kappa, &mut yld_out[..m]);
@@ -987,6 +1013,7 @@ fn apply_age_comorbidity(
         dws,
         method,
         age_seed,
+        true,
         yld_out,
         &mut sim_accum,
         &mut sim_active,
@@ -1308,18 +1335,7 @@ pub fn compute_daly_deterministic(
 }
 
 fn summarize_mc_draws(point: f64, draws: &mut [f64]) -> QalyResult<UncertaintySummary> {
-    let mut welford = WelfordAccumulator::new();
-    for &v in draws.iter() {
-        welford.push(v)?;
-    }
-    draws.sort_by(f64::total_cmp);
-    let mean = welford.mean().ok_or(QalyError::EmptyInput {
-        context: "summarize_mc_draws",
-    })?;
-    let sd = welford.sample_sd().unwrap_or(0.0);
-    let ui_lower_95 = quantile_type7_sorted(draws, 0.025)?;
-    let median = quantile_type7_sorted(draws, 0.50)?;
-    let ui_upper_95 = quantile_type7_sorted(draws, 0.975)?;
+    let (mean, sd, ui_lower_95, median, ui_upper_95) = summary_mean_sd_ui95_unsorted(draws)?;
     Ok(UncertaintySummary {
         point,
         mean,
@@ -1676,6 +1692,7 @@ pub fn compute_daly_monte_carlo(
                         &dw_buf[..m],
                         config.comorbidity,
                         sim_seed,
+                        false,
                         &mut yld_buf[..m],
                         &mut sim_accum[..m],
                         &mut sim_active,

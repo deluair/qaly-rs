@@ -5,56 +5,56 @@
   "passed_checks": 73,
   "failed_checks": [],
   "max_abs_diff_eq5d_gbd": 3.637978807091713e-12,
-  "max_abs_diff_aldvmm": 1.329053533893898e-11,
-  "python_peak_rss_mb": 231.62890625,
+  "max_abs_diff_aldvmm": 5.48369682995542e-12,
+  "python_peak_rss_mb": 231.25,
   "speedups": {
     "parity_aldvmm_n2000": {
-      "rust_warm_median_ms": 134.573687,
-      "rust_parity_cmd_ms": 134.298216,
-      "rust_wall_ms": 136.26779199694283,
-      "rust_rss_mb": 14.5,
-      "python_ms": 774.157681997167,
-      "speedup_x": 5.752667547833232
+      "rust_warm_median_ms": 118.114295,
+      "rust_parity_cmd_ms": 116.550781,
+      "rust_wall_ms": 119.25220701959915,
+      "rust_rss_mb": 14.375,
+      "python_ms": 1446.6160939773545,
+      "speedup_x": 12.247595381891367
     },
     "scale_aldvmm_n25000": {
-      "rust_warm_median_ms": 1064.046901,
-      "rust_1thread_ms": 6951.481341,
-      "rust_cold_ms": 1072.5586970000002,
-      "rust_wall_ms": 4252.118372998666,
-      "rust_rss_mb": 27.25390625,
-      "python_median_ms": 7727.945510996506,
-      "speedup_x": 7.262786540455801,
-      "speedup_1thread_x": 1.1116976557812077
+      "rust_warm_median_ms": 1074.733127,
+      "rust_1thread_ms": 5952.13173,
+      "rust_cold_ms": 1459.331845,
+      "rust_wall_ms": 10766.631478996715,
+      "rust_rss_mb": 22.30078125,
+      "python_median_ms": 11290.096061013173,
+      "speedup_x": 10.505022853932346,
+      "speedup_1thread_x": 1.8968155567036102
     },
     "eq5d_3125": {
-      "rust_warm_median_ms": 0.21648199999999998,
-      "rust_cold_ms": 1.934011,
-      "rust_rss_mb": 14.625,
-      "python_ms": 0.6578119937330484,
-      "speedup_x": 3.0386452163831104
+      "rust_warm_median_ms": 0.083696,
+      "rust_cold_ms": 1.923757,
+      "rust_rss_mb": 14.375,
+      "python_ms": 0.6996739830356091,
+      "speedup_x": 8.359706354373078
     },
     "daly_20x50_mc10k": {
-      "rust_warm_median_ms": 150.011232,
-      "rust_1thread_ms": 868.11629,
-      "rust_cold_ms": 153.81700800000002,
-      "rust_rss_mb": 36.140625,
-      "python_median_ms": 741.4833320071921,
-      "speedup_x": 4.942852092616585,
-      "speedup_1thread_x": 0.8541290384116534
+      "rust_warm_median_ms": 81.926193,
+      "rust_1thread_ms": 488.622999,
+      "rust_cold_ms": 88.37355400000001,
+      "rust_rss_mb": 52.2734375,
+      "python_median_ms": 1680.1040139980614,
+      "speedup_x": 20.507531870766428,
+      "speedup_1thread_x": 3.4384464452891246
     },
     "real_usaleep_mc10k": {
-      "rust_warm_median_ms": 281.01241500000003,
-      "rust_cold_ms": 289.620996,
-      "rust_rss_mb": 14.625,
-      "python_median_ms": 2734.5826600212604,
-      "speedup_x": 9.731180951636105
+      "rust_warm_median_ms": 155.505895,
+      "rust_cold_ms": 161.898514,
+      "rust_rss_mb": 14.375,
+      "python_median_ms": 3164.2341910046525,
+      "speedup_x": 20.34800154042168
     },
     "real_places_mc10k": {
-      "rust_warm_median_ms": 4.681372,
-      "rust_cold_ms": 16.748856,
-      "rust_rss_mb": 14.625,
-      "python_median_ms": 14.812248991802335,
-      "speedup_x": 3.164082878225088
+      "rust_warm_median_ms": 3.5956439999999996,
+      "rust_cold_ms": 15.153001,
+      "rust_rss_mb": 15.08203125,
+      "python_median_ms": 17.096716008381918,
+      "speedup_x": 4.754841137882927
     }
   },
   "checks": [
@@ -144,43 +144,43 @@
     },
     {
       "check": "parity_aldvmm_theta",
-      "max_abs_diff": 1.329053533893898e-11,
+      "max_abs_diff": 8.709699628184353e-14,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "parity_aldvmm_sigmas",
-      "max_abs_diff": 2.290390099801698e-13,
+      "max_abs_diff": 1.1102230246251565e-14,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "parity_aldvmm_fitted_mean",
-      "max_abs_diff": 8.993916722488393e-13,
+      "max_abs_diff": 9.992007221626409e-16,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "parity_aldvmm_fitted_first_10",
-      "max_abs_diff": 2.738920201750261e-12,
+      "max_abs_diff": 1.1213252548714081e-14,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "parity_aldvmm_se_hessian",
-      "max_abs_diff": 1.0116629756140583e-12,
+      "max_abs_diff": 2.669836574042961e-12,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "parity_aldvmm_se_sandwich",
-      "max_abs_diff": 2.070343896320992e-12,
+      "max_abs_diff": 5.454831031315166e-12,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "parity_aldvmm_se_sandwich_dof",
-      "max_abs_diff": 2.081335104264781e-12,
+      "max_abs_diff": 5.48369682995542e-12,
       "tolerance": 1e-07,
       "pass": true
     },
@@ -192,25 +192,25 @@
     },
     {
       "check": "scale_aldvmm_theta",
-      "max_abs_diff": 8.970602038971265e-14,
+      "max_abs_diff": 8.981704269217516e-14,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "scale_aldvmm_se_sandwich_dof",
-      "max_abs_diff": 2.9366439835420977e-13,
+      "max_abs_diff": 5.596564878196375e-13,
       "tolerance": 1e-07,
       "pass": true
     },
     {
       "check": "eq5d_3125_US_mean",
-      "max_abs_diff": 2.498001805406602e-16,
+      "max_abs_diff": 3.608224830031759e-16,
       "tolerance": 1e-10,
       "pass": true
     },
     {
       "check": "eq5d_3125_US_sd",
-      "max_abs_diff": 1.1102230246251565e-16,
+      "max_abs_diff": 7.216449660063518e-16,
       "tolerance": 1e-10,
       "pass": true
     },
@@ -258,13 +258,13 @@
     },
     {
       "check": "eq5d_3125_UK_mean",
-      "max_abs_diff": 4.996003610813204e-16,
+      "max_abs_diff": 7.771561172376096e-16,
       "tolerance": 1e-10,
       "pass": true
     },
     {
       "check": "eq5d_3125_UK_sd",
-      "max_abs_diff": 1.6653345369377348e-16,
+      "max_abs_diff": 1.942890293094024e-16,
       "tolerance": 1e-10,
       "pass": true
     },
@@ -312,13 +312,13 @@
     },
     {
       "check": "eq5d_3125_DE_mean",
-      "max_abs_diff": 1.6653345369377348e-16,
+      "max_abs_diff": 0.0,
       "tolerance": 1e-10,
       "pass": true
     },
     {
       "check": "eq5d_3125_DE_sd",
-      "max_abs_diff": 4.440892098500626e-16,
+      "max_abs_diff": 1.6653345369377348e-16,
       "tolerance": 1e-10,
       "pass": true
     },

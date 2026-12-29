@@ -21,7 +21,9 @@ use qaly_core::io::{
     json_format_f64, json_format_f64_array, life_table_to_json, mc_daly_report_to_json,
     read_cdc_places_csv, read_csv_file, read_usaleep_csv, CsvTable,
 };
-use qaly_core::linalg::{log_sum_exp, quantile_type7_sorted, WelfordAccumulator};
+use qaly_core::linalg::{
+    log_sum_exp, quantile_type7_sorted, summary_mean_sd_ui95_unsorted, WelfordAccumulator,
+};
 use qaly_core::rng::Xoshiro256PlusPlus;
 use qaly_core::{
     all_3125_states, build_abridged_life_table, compute_daly_deterministic,
@@ -934,14 +936,10 @@ fn analyze_usaleep_records(
         });
     }
 
-    let mut wf_mc_e0 = WelfordAccumulator::new();
-    let mut wf_mc_gap = WelfordAccumulator::new();
-    for (&ve, &vg) in mc_e0.iter().zip(mc_gap.iter()) {
-        wf_mc_e0.push(ve)?;
-        wf_mc_gap.push(vg)?;
-    }
-    mc_e0.sort_by(f64::total_cmp);
-    mc_gap.sort_by(f64::total_cmp);
+    let (mc_e0_mean, _, mc_e0_ui_lower_95, _, mc_e0_ui_upper_95) =
+        summary_mean_sd_ui95_unsorted(&mut mc_e0)?;
+    let (mc_gap_mean, _, mc_gap_ui_lower_95, _, mc_gap_ui_upper_95) =
+        summary_mean_sd_ui95_unsorted(&mut mc_gap)?;
 
     Ok(UsaleepAnalysis {
         n_tracts: n,
@@ -956,12 +954,12 @@ fn analyze_usaleep_records(
         se_mean: wf_se.mean().unwrap_or(0.0),
         gbd2010_gap_mean: wf_gap.mean().unwrap_or(0.0),
         mc_draws: draws,
-        mc_e0_mean: wf_mc_e0.mean().unwrap_or(0.0),
-        mc_e0_ui_lower_95: quantile_type7_sorted(&mc_e0, 0.025)?,
-        mc_e0_ui_upper_95: quantile_type7_sorted(&mc_e0, 0.975)?,
-        mc_gap_mean: wf_mc_gap.mean().unwrap_or(0.0),
-        mc_gap_ui_lower_95: quantile_type7_sorted(&mc_gap, 0.025)?,
-        mc_gap_ui_upper_95: quantile_type7_sorted(&mc_gap, 0.975)?,
+        mc_e0_mean,
+        mc_e0_ui_lower_95,
+        mc_e0_ui_upper_95,
+        mc_gap_mean,
+        mc_gap_ui_lower_95,
+        mc_gap_ui_upper_95,
     })
 }
 
@@ -1517,8 +1515,29 @@ fn run_bench(args: &[String]) -> QalyResult<()> {
     let warm_min_ms = sorted_warm[0];
     let warm_max_ms = sorted_warm[sorted_warm.len() - 1];
 
+    // Measure 1-thread baseline when running multi-threaded so threads_scaling (1 vs N) is reported.
+    let threads_1_ms = if threads > 1 {
+        let t1 = Instant::now();
+        let _ = execute_workload(&workload, &opts, 1, 10_000)?;
+        t1.elapsed().as_secs_f64() * 1000.0
+    } else {
+        warm_median_ms
+    };
+    let scaling_speedup_x = if warm_median_ms > 0.0 {
+        threads_1_ms / warm_median_ms
+    } else {
+        1.0
+    };
+    let threads_scaling_json = format!(
+        "{{\"threads_1_ms\":{},\"threads_n\":{},\"threads_n_ms\":{},\"speedup_x\":{}}}",
+        json_format_f64(threads_1_ms),
+        threads,
+        json_format_f64(warm_median_ms),
+        json_format_f64(scaling_speedup_x),
+    );
+
     let json = format!(
-        "{{\"command\":\"bench\",\"mode\":{},\"input\":{},\"runs\":{},\"threads\":{},\"io_ms\":{},\"cold_ms\":{},\"warm_runs_ms\":{},\"warm_median_ms\":{},\"warm_min_ms\":{},\"warm_max_ms\":{},\"median_ms\":{},\"key_estimates\":{}}}",
+        "{{\"command\":\"bench\",\"mode\":{},\"input\":{},\"runs\":{},\"threads\":{},\"io_ms\":{},\"cold_ms\":{},\"warm_runs_ms\":{},\"warm_median_ms\":{},\"warm_min_ms\":{},\"warm_max_ms\":{},\"median_ms\":{},\"scale_ms_median\":{},\"threads_scaling\":{},\"key_estimates\":{}}}",
         json_escape_string(resolved_mode.as_str()),
         json_escape_string(input_path),
         runs,
@@ -1530,6 +1549,8 @@ fn run_bench(args: &[String]) -> QalyResult<()> {
         json_format_f64(warm_min_ms),
         json_format_f64(warm_max_ms),
         json_format_f64(warm_median_ms),
+        json_format_f64(warm_median_ms),
+        threads_scaling_json,
         outcome_to_key_metrics_json(&last_outcome),
     );
     write_json_output(opts.output.as_deref(), &json)

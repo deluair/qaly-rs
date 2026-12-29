@@ -2,7 +2,7 @@
 
 **Health Utility Mapping (EQ-5D-5L, ALDVMM Mixture MLE) & GBD Burden of Disease (YLL/YLD/DALY) in Pure Base Rust**
 
-`qaly-rs` is a zero-dependency (`std`-only) IEEE-754 `f64` library and CLI for quantitative health economics and epidemiological burden-of-disease estimation. It implements multi-country EQ-5D-5L value-set scoring and QALY integration, the Adjusted Limited Dependent Variable Mixture Model (ALDVMM) with analytical gradients and Huber–White sandwich inference, and Global Burden of Disease (GBD) abridged period life tables, YLL/YLD/DALY aggregation, multiplicative comorbidity adjustment, and 10,000-draw Monte Carlo uncertainty intervals (UIs).
+`qaly-rs` (`qaly-core` / `qaly-cli`, binary `qaly`) is a zero-dependency (`std`-only), `#![forbid(unsafe_code)]`, IEEE-754 `f64` computational health economics and epidemiological burden-of-disease crate. It implements multi-country EQ-5D-5L value-set scoring and QALY integration, the Adjusted Limited Dependent Variable Mixture Model (ALDVMM) with analytical gradients and Huber–White sandwich inference, and Global Burden of Disease (GBD) abridged period life tables, YLL/YLD/DALY aggregation, multiplicative comorbidity adjustment, and 10,000-draw Monte Carlo uncertainty intervals (UIs).
 
 ---
 
@@ -10,25 +10,24 @@
 
 Health-state utility distributions break standard regression estimators. EQ-5D-5L utilities exhibit:
 - a point mass at full health ($y = 1$),
-- a **discrete structural gap** $(\Psi_2, 1)$ where no valid health state exists (e.g., $(0.943, 1)$ under the US Pickard et al. 2019 tariff),
-- left-skewness, multimodality across severity clusters, and
-- worse-than-dead values bounded below by $\Psi_1 < 0$ (e.g., $-0.573$ US, $-0.285$ UK, $-0.661$ Germany).
+- a **discrete structural gap** $(\Psi_2, 1)$ where no valid health state exists (e.g., $(0.943, 1)$ under the US Pickard et al. 2019 value set),
+- pronounced left-skewness and multimodality across clinical severity clusters, and
+- worse-than-dead valuations bounded below at $\Psi_1 < 0$ ($-0.573$ US, $-0.285$ UK, $-0.661$ Germany).
 
-OLS produces biased predictions outside the feasible support and fails to capture the gap jump at full health; single-component Tobit cannot separate healthy and severely impaired sub-populations. On the empirical parity dataset (`parity.csv`, $N = 2{,}000$), a 3-component ALDVMM achieves $\ell = -959.68$ versus native StataNow `tobit` $\ell = -1{,}411.08$ ($\Delta\ell = +451.40$).
+Linear OLS yields biased predictions outside feasible utility support and misses the discontinuous jump across $(\Psi_2, 1)$; single-component Tobit cannot separate healthy and severely impaired sub-populations. On the empirical parity sample (`parity.csv`, $N = 2{,}000$), a 3-component ALDVMM attains $\ell = -959.680$ versus native StataNow `tobit` $\ell = -1{,}411.078$ ($\Delta\ell = +451.40$).
 
-Meanwhile, reproducible HTA submissions (NICE, ICER) and national GBD pipelines routinely suffer from dependency drift across BLAS/LAPACK builds, Python virtual environments, R package versions, and proprietary Stata licenses. `qaly-rs` eliminates that dependency surface:
+Meanwhile, reproducible health technology assessments (NICE, ICER) and national GBD pipelines routinely suffer from dependency drift across BLAS/LAPACK builds, Python environments, R CRAN snapshots, and proprietary Stata licenses. `qaly-rs` removes that entire dependency surface:
 
-- **`qaly-core`** (`crates/qaly-core/Cargo.toml`): **empty `[dependencies]` table** — pure Rust `std` only.
-- **`qaly-cli`** (`crates/qaly-cli/Cargo.toml`): depends solely on `qaly-core` (zero-dependency CLI argument, CSV, and JSON helpers in `std`).
-- **Safety:** `#![forbid(unsafe_code)]` in both crates; zero `unwrap()` / `expect()` / `panic!` calls in library or CLI source; fallible results return `Result<T, QalyError>`.
-- **Numerical stability:** Neumaier compensated summation, Welford single-pass moments (Bessel $N-1$ correction), log-sum-exp, Cody rational Chebyshev `erfc`, Laplace continued-fraction inverse Mills ratios for $|z| > 8$ (no `0/0` NaNs even at $|z| = 100$), 9-term Maclaurin stabilization for discounted QALYs, and partial-pivoting LU / Cholesky decomposition.
-- **Deterministic parallelism:** Multi-core work uses `std::thread::scope`. Monte Carlo draws use per-draw `SplitMix64` $\to$ `Xoshiro256++` substreams keyed on `(master_seed, draw_index)` for bit-identical outputs regardless of thread count.
+- **Zero external dependencies:** `crates/qaly-core/Cargo.toml` has an empty `[dependencies]` table (`std` only); `crates/qaly-cli/Cargo.toml` depends solely on `qaly-core` (with zero-dependency CLI argument, CSV, and JSON parsers in `std`).
+- **Memory & error safety:** `#![forbid(unsafe_code)]` across both crates; zero `unwrap()`, `expect()`, or `panic!` calls in library or CLI source (`Result<T, QalyError>` throughout).
+- **Numerical rigor:** Neumaier compensated summation, Welford single-pass moments (Bessel $N-1$ correction), log-sum-exp, Cody rational Chebyshev `erfc`, Laplace continued-fraction inverse Mills ratios for $|z| > 8$ (preventing `0/0` NaNs even at $|z| = 100$), 9-term Maclaurin stabilization for discounted QALYs, and partial-pivoting LU / Cholesky linear solvers.
+- **Deterministic multi-core parallelism:** Work-stealing-free static chunking over `std::thread::scope`, with per-draw `SplitMix64` $\to$ `Xoshiro256++` RNG substreams keyed on `(master_seed, draw_index)` for bit-exact Monte Carlo outputs across any thread count.
 
 ---
 
 ## Live Measured Benchmarks
 
-All figures below are copied directly from [`benchmarks/results.json`](benchmarks/results.json) (`measured_at_utc: 2026-12-29T10:48:45Z`; diagnostics exit codes: `primary_rc: 0`, `r_rc: 0`, `stata_rc: 0`, `m4_rc: 0`, `ms5_rc: 0`) and [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json). No numbers are extrapolated or fabricated.
+All cross-architecture and cross-engine figures below come directly from [`benchmarks/results.json`](benchmarks/results.json) (`measured_at_utc: 2026-12-29T17:19:00Z`; diagnostics exit codes: `primary_rc: 0`, `r_rc: 0`, `stata_rc: 0`, `m4_rc: 0`, `ms5_rc: 0`). Because `rust_b2` and `rust_parity` are `null` in `benchmarks/results.json`, the same-host `b2` Rust timings and 73-check Rust-vs-Python parity suite are reported separately from [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), which pairs with the exact `python_b2` run in `benchmarks/results.json`. No figures are extrapolated or fabricated.
 
 ### A. Cross-Architecture & Cross-Engine Scale Benchmark (`scale.csv`)
 
@@ -36,67 +35,68 @@ Workload: **3-component ALDVMM MLE**, $N = 25{,}000$, $p = 4$, $q = 3$, $K = 21$
 
 | Host | Engine | Threads | Warm Runs (ms) | Warm Median (ms) | Cold (ms) | I/O (ms) | Same-Host Speedup |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`mm4`** (Mac Mini M4) | Rust `qaly` | 10 | `[2231.33, 1962.14, 1757.05]` | **1,962.14** | 2,013.59 | 20.85 | **13.27x** vs. StataNow |
-| **`mm4`** (Mac Mini M4) | StataNow 19.5 SE¹ | SE | `[26044]` (1 full run) | 26,044 | — | — | baseline |
-| **`m5`** (MacBook Air M5) | Rust `qaly` | 10 | `[1126.54, 1077.35, 1109.24]` | **1,109.24** | 1,070.38 | 14.97 | **5.93x** vs. R 4.6.2 |
-| **`m5`** (MacBook Air M5) | R 4.6.2 (2026-10-29)² | 1 | `[6963, 6575, 6373]` | 6,575 | 6,967 | 4.00 | baseline |
-| **`m4`** (MacBook Air M4) | Rust `qaly` | 10 | `[1416.81, 2014.50, 1820.09]` | **1,820.09** | 1,668.80 | 16.51 | **2.23x** vs. Python |
-| **`m4`** (MacBook Air M4) | Python 3.12.13 NumPy/SciPy³ | BLAS | `[4154.84, 4047.01, 4056.56]` | 4,056.56 | 4,158.01 | 3.17 | baseline (312.31 MB RSS) |
-| **`ms5`** (Apple Silicon) | Rust `qaly` | 18 | `[606.41, 744.67, 599.83]` | **606.41** | 675.39 | 18.60 | — (Rust only) |
-| **`b2`** (AMD Ryzen 7 6800H, 8C/16T) | Rust `qaly`⁴ | 16 / 1 | — | **1,064.05** / 6,951.48 | 1,072.56 | — | **7.26x** / **1.11x** vs. Python |
-| **`b2`** (AMD Ryzen 7 6800H, 8C/16T) | Python 3.12.3 NumPy/SciPy | BLAS | `[11113.56, 7727.95, 7622.39]` | 7,727.95 | 11,121.28 | 7.72 | baseline (231.63 MB RSS) |
+| **`mm4`** (Mac Mini M4) | Rust `qaly` | 10 | `[956.85, 998.50, 997.46]` | **997.46** | 1,024.05 | 43.25 | **22.79x** vs. StataNow |
+| **`mm4`** (Mac Mini M4) | StataNow 19.5 SE¹ | SE | `[22731]` (1 full run) | 22,731 | — | — | baseline |
+| **`m5`** (MacBook Air M5) | Rust `qaly` | 10 | `[686.63, 709.33, 697.09]` | **697.09** | 689.51 | 27.62 | **8.77x** vs. R 4.6.2 |
+| **`m5`** (MacBook Air M5) | R 4.6.2 (2026-10-29)² | 1 | `[6092, 6142, 6111]` | 6,111.00 | 6,095 | 3.00 | baseline |
+| **`m4`** (MacBook Air M4) | Rust `qaly` | 10 | `[816.50, 844.77, 843.65]` | **843.65** | 812.15 | 19.40 | **4.62x** vs. Python |
+| **`m4`** (MacBook Air M4) | Python 3.12.13 NumPy/SciPy³ | BLAS | `[3894.71, 3894.73, 3897.47]` | 3,894.73 | 3,897.35 | 2.64 | baseline (303.80 MB RSS) |
+| **`ms5`** (Apple Silicon) | Rust `qaly` | 18 | `[524.58, 515.77, 514.62]` | **515.77** | 502.67 | 13.88 | **5.90x** vs. 1T Rust |
+| **`b2`** (AMD Ryzen 7 6800H) | Python 3.12.3 NumPy/SciPy⁴ | BLAS | `[16088.12, 11290.10, 9423.65]` | 11,290.10 | 16,103.47 | 15.34 | baseline (231.25 MB RSS) |
 
-¹ *StataNow 19.5 SE (`mm4`) ran 1 full $N = 25{,}000$, 5-restart iteration (no row cap) and reported `converged: false` on `scale.csv` despite reaching `grad_inf_norm = 3.09e-11` and matching Rust $\hat{\boldsymbol{\theta}}$ to `2.498e-16`. Additional `mm4` StataNow 19.5 SE timings in `benchmarks/results.json`: `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) = **2,000 ms** (`ll = -959.680165937153`, vs. native `tobit` `ll = -1411.078238185244`, $\Delta\ell = +451.40$); EQ-5D-5L 3,125 states × 3 countries = **3 ms** (runs `[3, 4, 3]`); GBD 20×50 DALY + 10,000 MC UIs (all 213 series) = **2,816 ms** (runs `[2671, 2821, 2816]`).*
+*Single-thread vs. multi-core `rust_*` scaling on `scale.csv` in `benchmarks/results.json`:* `mm4` `3,709.62 ms` (1T) $\to$ `997.46 ms` (10T, **3.72x**); `m5` `3,104.39 ms` (1T) $\to$ `697.09 ms` (10T, **4.45x**); `m4` `3,577.78 ms` (1T) $\to$ `843.65 ms` (10T, **4.24x**); `ms5` `3,043.87 ms` (1T) $\to$ `515.77 ms` (18T, **5.90x**).
 
-² *R 4.6.2 (`m5`) additional timings in `benchmarks/results.json`: `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) = **600 ms** (`cold_ms = 609`, `io_ms = 9.0`, `ll = -959.680165937153`); EQ-5D-5L 3,125 states × 3 countries = **1 ms** (runs `[2, 1, 0]`); GBD 20×50 DALY + 10,000 MC UIs (all 213 series) = **1,052 ms** (1 run).*
+¹ *StataNow 19.5 SE (`mm4`) ran 1 full $N = 25{,}000$, 5-restart iteration (no row cap) instead of 3 repeats to stay within the Stata SE 60s timeout; it reported `converged: false` on `scale.csv` despite reaching `grad_inf_norm = 3.09e-11` (`ll = -12335.358683828754`) and matching Rust $\hat{\boldsymbol{\theta}}$ to `2.220e-16`. Additional `mm4` StataNow 19.5 SE timings in `benchmarks/results.json`: `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) = **1,194 ms** (`converged: true`, `ll = -959.6801659371527`, vs. native `tobit` `ll = -1411.0782381852437`, $\Delta\ell = +451.40$); EQ-5D-5L 3,125 states $\times$ 3 countries = **3 ms** (runs `[3, 3, 4]`); GBD 20×50 DALY + 10,000 MC UIs (all 213 series) = **2,622 ms** (runs `[2622, 2620, 2635]`).*
 
-³ *Python 3.12.13 (`m4`) reported `converged: false` on `scale.csv` (`grad_inf_norm = 1.98e-8`, just above SciPy's `1e-8` threshold) and `parity.csv` (`grad_inf_norm = 2.69e-8`), while matching Rust $\hat{\boldsymbol{\theta}}$ to `3.388e-13` and $\ell$ to `3.638e-12` on `scale.csv`.*
+² *Additional `m5` R 4.6.2 timings in `benchmarks/results.json`: `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) = **552 ms** (`cold_ms = 556`, `io_ms = 4.00`, `converged: true`, `ll = -959.6801659371527`); EQ-5D-5L 3,125 states $\times$ 3 countries = **1 ms** (runs `[2, 1, 0]`); GBD 20×50 DALY + 10,000 MC UIs (all 213 series) = **1,005 ms** (1 run).*
 
-⁴ *In `benchmarks/results.json`, `rust_b2` and `rust_parity` are `null`; the `b2` Rust timings above come directly from [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), which pairs with the exact same `python_b2` run (identical to full float precision: `parity = 774.157681997167 ms`, `scale = 7727.945510996506 ms`, `eq5d = 0.6578119937330484 ms`, `daly = 741.4833320071921 ms`, `usaleep = 2734.5826600212604 ms`, `places = 14.812248991802335 ms`).*
+³ *Python 3.12.13 (`m4`) reported `converged: false` on `scale.csv` (`grad_inf_norm = 1.98e-8`, slightly above SciPy's `1e-8` tolerance) and `parity.csv` (`422.66 ms`, `grad_inf_norm = 2.69e-8`), while matching Rust $\hat{\boldsymbol{\theta}}$ to `3.388e-13` and $\ell$ to `1.819e-12` on `scale.csv`.*
+
+⁴ *In `benchmarks/results.json`, `rust_b2` and `rust_parity` are `null`. Same-host `b2` Rust timings and parity comparisons are given in Table B from [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), paired against the identical `python_b2` measurements.*
 
 ### B. Full 6-Workload Same-Host Suite on `b2` (AMD Ryzen 7 6800H, 8C/16T)
 
-Source: [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json) paired with `python_b2` in [`benchmarks/results.json`](benchmarks/results.json). Every workload runs identical algorithms, restart counts, comorbidity attribution, and 213-series quantile summaries.
+Source: [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json) paired with `python_b2` in [`benchmarks/results.json`](benchmarks/results.json). Every workload executes identical algorithms, restart counts, multiplicative comorbidity attribution, and 213-series Hyndman–Fan Type 7 quantile summaries.
 
 | Workload | Rust Multi-Core (ms) | Rust 1-Thread (ms) | Python 3.12.3 NumPy/SciPy (ms) | Speedup (Multi / 1T) | Rust RSS (MB) |
 |---|---:|---:|---:|---:|---:|
-| ALDVMM `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) | **134.57** | — | 774.16 | **5.75x** | 14.50 |
-| ALDVMM `scale.csv` ($N=25{,}000$, $C=3$, 5 restarts) | **1,064.05** | 6,951.48 | 7,727.95 | **7.26x** / **1.11x** | 27.25 |
-| EQ-5D-5L 3,125 canonical states (US, UK, DE) | **0.216** | — | 0.658 | **3.04x** | 14.63 |
-| GBD 20×50 DALY + 10,000 MC UIs (all 213 series) | **150.01** | 868.12 | 741.48 | **4.94x** / **0.85x** | 36.14 |
-| Real CDC USALEEP (20,000 tracts × 10,000 MC draws) | **281.01** | — | 2,734.58 | **9.73x** | 14.63 |
-| Real CDC PLACES/ACS (19,966 rows + 10,000 MC draws) | **4.68** | — | 14.81 | **3.16x** | 14.63 |
+| ALDVMM `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) | **118.11** | — | 1,446.62 | **12.25x** | 14.38 |
+| ALDVMM `scale.csv` ($N=25{,}000$, $C=3$, 5 restarts) | **1,074.73** | 5,952.13 | 11,290.10 | **10.51x** / **1.90x** | 22.30 |
+| EQ-5D-5L 3,125 canonical states (US, UK, DE) | **0.084** | — | 0.700 | **8.36x** | 14.38 |
+| GBD 20×50 DALY + 10,000 MC UIs (all 213 series) | **81.93** | 488.62 | 1,680.10 | **20.51x** / **3.44x** | 52.27 |
+| Real CDC USALEEP (20,000 tracts × 10,000 MC draws) | **155.51** | — | 3,164.23 | **20.35x** | 14.38 |
+| Real CDC PLACES/ACS (19,966 rows + 10,000 MC draws) | **3.60** | — | 17.10 | **4.75x** | 15.08 |
 
-Peak RSS on `b2`: **231.63 MB** for Python NumPy/SciPy versus **36.14 MB** max (**6.41x** lower) and **14.50 MB** min (**15.97x** lower) for Rust.
+Peak RSS on `b2`: **231.25 MB** for Python NumPy/SciPy versus **52.27 MB** max (**4.42x** lower) and **14.38 MB** min (**16.08x** lower) for Rust.
 
-### C. Empirical Public-Health Benchmark Outputs
+### C. Empirical Public-Health & Deterministic GBD Outputs
 
-Real CDC datasets documented in [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md) (never committed verbatim when $> 500\text{ KB}$) plus the deterministic 20×50 GBD benchmark ([`benchmarks/results.json`](benchmarks/results.json)):
+Real CDC datasets documented in [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md) (kept out of git when $> 500\text{ KB}$) plus the 20×50 GBD benchmark ([`benchmarks/results.json`](benchmarks/results.json)):
 
-- **CDC/NCHS USALEEP (2010–2015; 20,000 US Census tracts, 14 states):**
-  mean $e_0 = 78.776$ yr ($\text{SD} = 3.970$, range $[59.9, 93.4]$, mean Chiang $\text{SE} = 1.925$ yr); GBD 2010 normative YLL gap $= 7.281$ yr. 10,000-draw MC $e_0$ 95% UI: $[78.748, 78.803]$ yr; gap 95% UI: $[7.321, 7.373]$ yr.
-- **CDC PLACES / ACS (2017–2021; 19,966 tract-measure records across 9 SDOH measures, total population $8{,}354{,}301.22$):**
+- **CDC/NCHS USALEEP (2010–2015; 20,000 US Census tracts across 14 states):**
+  mean $e_0 = 78.776\text{ yr}$ ($\text{SD} = 3.970$, range $[59.9, 93.4]$, mean Chiang $\text{SE} = 1.925\text{ yr}$); GBD 2010 normative YLL gap $= 7.281\text{ yr}$. 10,000-draw MC $e_0$ 95% UI: $[78.748, 78.803]\text{ yr}$; gap 95% UI: $[7.321, 7.373]\text{ yr}$.
+- **CDC PLACES / ACS (2017–2021; 19,966 clean tract-measure records across 9 SDOH measures, total population $8{,}354{,}301.22$):**
   deterministic total YLD $= 844{,}974.54$; 10,000-draw MC mean $= 845{,}256.68$, 95% UI: $[780{,}135.16, 913{,}496.87]$.
 - **Deterministic 20-Age × 50-Cause GBD Grid (population $3{,}125{,}000$):**
-  YLL $= 503{,}349.28$, comorbidity-adjusted YLD $= 191{,}372.79$, total DALY $= 694{,}722.08$ (crude rate $22{,}231.11$ per 100k); 10,000-draw MC mean $= 694{,}722.65$, 95% UI: $[685{,}689.02, 703{,}872.82]$ (`SD = 4,636.26`).
+  YLL $= 503{,}349.28$, comorbidity-adjusted YLD $= 191{,}372.79$, total DALY $= 694{,}722.08$ (crude rate $22{,}231.11$ per 100k); 10,000-draw MC mean $= 694{,}722.65$, 95% UI: $[685{,}689.02, 703{,}872.82]$ ($\text{SD} = 4{,}636.26$).
 
 ---
 
 ## Mathematical Formulation & Implemented Estimators
 
-Full derivations, edge cases, and complete 5×5 tariff tables are in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md).
+Complete derivations, edge-case guards, and full $5 \times 5$ country tariff tables are in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md).
 
 ### 1. Multi-Country EQ-5D-5L Value-Set Scoring & QALY Integration
 
-For a health state $s = (\text{MO}, \text{SC}, \text{UA}, \text{PD}, \text{AD}) \in \{1,\dots,5\}^5$ ($5^5 = 3{,}125$ states) and additive decrement matrix $\boldsymbol{\Delta} = [\delta_{d,\ell}]$ with $\delta_{d,1} \equiv 0$:
+For health state $s = (\text{MO}, \text{SC}, \text{UA}, \text{PD}, \text{AD}) \in \{1,\dots,5\}^5$ ($5^5 = 3{,}125$ canonical states) and additive decrement matrix $\boldsymbol{\Delta} = [\delta_{d,\ell}]$ with $\delta_{d,1} \equiv 0$:
 
 $$U(s) = 1 - c_0\,\mathbb{I}(s \ne (1,1,1,1,1)) - \sum_{d=1}^{5} \delta_{d, s_d}$$
 
 | Country | Primary Citation | $c_0$ | $U(11111)$ | Next-Best $\Psi_2$ | Pit State $\Psi_1 = U(55555)$ |
 |---|---|---:|---:|---:|---:|
-| United States | Pickard et al. (2019, *Value Health*) | 0.0 | 1.000 | 0.943 (`11112`) | $-0.573$ |
-| United Kingdom (England) | Devlin et al. (2018, *Health Econ*) | 0.0 | 1.000 | 0.950 (`12111`/`11211`) | $-0.285$ |
-| Germany | Ludwig et al. (2018, *PharmacoEconomics*) | 0.0 | 1.000 | 0.974 (`21111`) | $-0.661$ |
+| United States | Pickard et al. (2019, *Value Health* 22(8): 931–941) | 0.0 | 1.000 | 0.943 (`11112`) | $-0.573$ |
+| United Kingdom (England) | Devlin et al. (2018, *Health Econ* 27(1): 7–22) | 0.0 | 1.000 | 0.950 (`12111`/`11211`) | $-0.285$ |
+| Germany | Ludwig, Graf von der Schulenburg & Greiner (2018, *PharmacoEconomics* 36(6): 663–674) | 0.0 | 1.000 | 0.974 (`21111`) | $-0.661$ |
 
 Custom monotonic additive tariffs are supported via `ValueSet::custom(...)`, which derives $(\Psi_1, \Psi_2)$ automatically.
 
@@ -104,15 +104,15 @@ For longitudinal utility trajectories $(t_k, u_k)$ with continuous discount rate
 
 $$\text{QALY} = \sum_{k=0}^{M-2} e^{-\rho t_k}\,\Delta t_k \Big[u_k\,\varphi_1(-\rho \Delta t_k) + (u_{k+1} - u_k)\,\psi_2(-\rho \Delta t_k)\Big]$$
 
-where $\varphi_1(z) = (e^z - 1)/z$ and $\psi_2(z) = (z e^z - e^z + 1)/z^2$ use a 9-term Maclaurin polynomial for $|z| < 0.1$ (truncation error $< 3 \times 10^{-16}$), smoothly reducing to the undiscounted trapezoid $\frac{u_k + u_{k+1}}{2}\Delta t_k$ as $r \to 0$.
+where $\varphi_1(z) = (e^z - 1)/z$ and $\psi_2(z) = (z e^z - e^z + 1)/z^2$ evaluate via a 9-term Maclaurin polynomial for $|z| < 0.1$ (truncation error $< 3 \times 10^{-16}$), smoothly reducing to the undiscounted trapezoid $\frac{u_k + u_{k+1}}{2}\Delta t_k$ as $r \to 0$.
 
 ### 2. ALDVMM Multi-Component Censored/Gap Mixture MLE
 
-Following Hernández Alava, Wailoo & Ara (2012, *Value Health*; 2014, *MDM*) and Hernández Alava & Wailoo (2015, *Stata J*), with $C$ latent Gaussian components $Y_{ic}^* \sim \mathcal{N}(\mathbf{x}_i^\top\boldsymbol{\beta}_c, \sigma_c^2)$ ($\sigma_c = e^{\eta_c}$) and multinomial logit mixing weights $\pi_{ic}(\boldsymbol{\delta})$ ($\boldsymbol{\delta}_C \equiv \mathbf{0}$, total free parameters $K = Cp + C + (C-1)q$):
+Following Hernández Alava, Wailoo & Ara (2012, *Value Health* 15(3): 550–561), Hernández Alava et al. (2014, *Med Decis Making* 34(7): 919–930), and Hernández Alava & Wailoo (2015, *Stata J* 15(3): 737–750), with $C$ latent Gaussian components $Y_{ic}^* \sim \mathcal{N}(\mathbf{x}_i^\top\boldsymbol{\beta}_c, \sigma_c^2)$ ($\sigma_c = e^{\eta_c}$) and multinomial logit mixing weights $\pi_{ic}(\boldsymbol{\delta})$ ($\boldsymbol{\delta}_C \equiv \mathbf{0}$, total free parameters $K = Cp + C + (C-1)q$):
 
 $$Y_i = \begin{cases} \Psi_1 & Y_{ic}^* \le \Psi_1 \quad (\text{lower censoring}), \\ Y_{ic}^* & \Psi_1 < Y_{ic}^* < \Psi_2 \quad (\text{interior, including } y_i = \Psi_2), \\ y_{\max} & Y_{ic}^* \ge \Psi_2 \quad (\text{upper censoring + gap absorption onto } 1). \end{cases}$$
 
-The component log-density / log-mass and mixture log-likelihood are:
+With standardized thresholds $z_{ic}^{(1)} = (\Psi_1 - \mu_{ic})/\sigma_c$, $z_{ic} = (y_i - \mu_{ic})/\sigma_c$, and $z_{ic}^{(2)} = (\Psi_2 - \mu_{ic})/\sigma_c$, the component log-density / log-mass and mixture log-likelihood are:
 
 $$\ln f_c(y_i) = \begin{cases} \ln\Phi\!\left(z_{ic}^{(1)}\right) & r_i = \text{L}, \\ -\eta_c - \tfrac{1}{2}\ln(2\pi) - \tfrac{1}{2}z_{ic}^2 & r_i = \text{I}, \\ \ln\bar{\Phi}\!\left(z_{ic}^{(2)}\right) & r_i = \text{U}, \end{cases} \qquad \ell(\boldsymbol{\theta}) = \sum_{i=1}^{N} \operatorname{LSE}_{c=1}^{C}\!\big(\ln \pi_{ic}(\boldsymbol{\delta}) + \ln f_c(y_i)\big)$$
 
@@ -120,20 +120,20 @@ with exact analytical scores weighted by posterior responsibilities $\gamma_{ic}
 
 $$\frac{\partial\ell_i}{\partial\boldsymbol{\beta}_c} = \gamma_{ic}\frac{\partial\ln f_c}{\partial\mu_{ic}}\mathbf{x}_i, \qquad \frac{\partial\ell_i}{\partial\eta_c} = \gamma_{ic}\frac{\partial\ln f_c}{\partial\eta_c}, \qquad \frac{\partial\ell_i}{\partial\boldsymbol{\delta}_m} = (\gamma_{im} - \pi_{im})\mathbf{w}_i.$$
 
-- **Optimization:** Multi-start hybrid two-stage solver — censored/gap EM warm-start (exact truncated-normal conditional first/second moments + weighted normal equations + damped IRLS for $\boldsymbol{\delta}$) followed by BFGS quasi-Newton polish with Strong Wolfe zoom line search ($c_1 = 10^{-4}, c_2 = 0.9$). Components are canonicalized post-convergence by non-decreasing mean $\bar{\mu}_1 \le \dots \le \bar{\mu}_C$.
+- **Two-stage optimization:** Multi-start hybrid solver — censored/gap EM warm-start (exact truncated-normal conditional first and second moments + weighted normal equations + damped IRLS for $\boldsymbol{\delta}$) followed by BFGS quasi-Newton polish with Strong Wolfe zoom line search ($c_1 = 10^{-4}, c_2 = 0.9$). Post-convergence, components are canonicalized in non-decreasing latent mean order $\bar{\mu}_1 \le \dots \le \bar{\mu}_C$.
 - **Expected utility & Delta-Method SEs:**
   $$\hat{E}_{ic} = \Psi_1 \Phi\!\left(z_{ic}^{(1)}\right) + y_{\max}\bar{\Phi}\!\left(z_{ic}^{(2)}\right) + \mu_{ic}\!\left(\Phi\!\left(z_{ic}^{(2)}\right) - \Phi\!\left(z_{ic}^{(1)}\right)\right) + \sigma_c\!\left(\phi\!\left(z_{ic}^{(1)}\right) - \phi\!\left(z_{ic}^{(2)}\right)\right)$$
-  with analytical derivatives including the discontinuous gap jump terms $\frac{y_{\max} - \Psi_2}{\sigma_c}\phi(z_{ic}^{(2)})$ (w.r.t. $\mu_{ic}$) and $(y_{\max} - \Psi_2)z_{ic}^{(2)}\phi(z_{ic}^{(2)})$ (w.r.t. $\eta_c$).
-- **Covariance estimators:** Observed negative Hessian $\mathbf{H}$ via central differences of the exact analytical gradient ($h_j = \varepsilon^{1/3}\max(1, |\hat{\theta}_j|)$), OPG meat $\mathbf{J} = \sum_i \mathbf{s}_i\mathbf{s}_i^\top$, inverse Hessian $\mathbf{H}^{-1}$, OPG $\mathbf{J}^{-1}$, asymptotic Huber–White sandwich $\mathbf{H}^{-1}\mathbf{J}\mathbf{H}^{-1}$, and small-sample DOF-corrected sandwich $\frac{N}{N-K}\mathbf{H}^{-1}\mathbf{J}\mathbf{H}^{-1}$ (all explicitly symmetrized).
+  with analytical derivatives incorporating the discontinuous structural-gap jump terms $\frac{y_{\max} - \Psi_2}{\sigma_c}\phi(z_{ic}^{(2)})$ (w.r.t. $\mu_{ic}$) and $(y_{\max} - \Psi_2)z_{ic}^{(2)}\phi(z_{ic}^{(2)})$ (w.r.t. $\eta_c$).
+- **Covariance estimators:** Observed negative Hessian $\mathbf{H}$ via central finite differences of the analytical gradient ($h_j = \varepsilon^{1/3}\max(1, |\hat{\theta}_j|)$), OPG meat $\mathbf{J} = \sum_i \mathbf{s}_i\mathbf{s}_i^\top$, inverse Hessian $\mathbf{H}^{-1}$, OPG $\mathbf{J}^{-1}$, asymptotic Huber–White sandwich $\mathbf{H}^{-1}\mathbf{J}\mathbf{H}^{-1}$, and small-sample DOF-corrected sandwich $\frac{N}{N-K}\mathbf{H}^{-1}\mathbf{J}\mathbf{H}^{-1}$ (all explicitly symmetrized).
 
 ### 3. GBD Abridged Life Tables, YLL, YLD, Comorbidity & Monte Carlo UIs
 
-Following Murray et al. (2012, *Lancet*), Salomon et al. (2012, *Lancet*), Chiang (1984), and Arias et al. (2018, CDC USALEEP):
+Following Murray et al. (2012, *The Lancet* 380(9859): 2197–2223), Salomon et al. (2012, *The Lancet* 380(9859): 2129–2143), Chiang (1984), and Arias et al. (2018, CDC NCHS USALEEP):
 
-- **Abridged life table:** Computes ${}_{n_a}m_{x_a} = D_a/P_a$, Keyfitz/Preston separation factors ${}_{n_a}a_{x_a}$, ${}_{n_a}q_{x_a}$, $l_x$, ${}_nd_x$, ${}_nL_x$, reverse Neumaier $T_x$, and $e_x = T_x / l_x$. Analytical Chiang variance propagates $\operatorname{Var}({}_nq_x) = {}_nq_x^2(1 - {}_nq_x)/D_x$ with both classical Chiang ($\operatorname{Var}(e_\omega) = 0$) and Chiang–Silcocks / USALEEP ($\operatorname{Var}(e_\omega) = 1/(D_\omega m_\omega^2)$) modes.
-- **YLL:** Uses the 23-knot GBD 2010 standard reference life table ($e^*(0) = 86.02$ yr, $e^*(105) = 1.56$ yr; piecewise linear interpolation): $\text{YLL}_{a,c} = D_{a,c}\,e^*(\tilde{x}_a)$, plus optional generalized GBD 1990 discounting and age weighting ($r, K, \beta, C$).
-- **YLD & multiplicative comorbidity:** Exact analytical expected combined disability weight $\overline{\text{DW}}_a^{\text{comb}} = 1 - \prod_{c}(1 - p_{a,c}\text{DW}_c)$ evaluated via $-\operatorname{expm1}(\sum_c \ln(1 - p_{a,c}\text{DW}_c))$, proportionally attributed via $\kappa_a = \overline{\text{DW}}_a^{\text{comb}} / \sum_c p_{a,c}\text{DW}_c$ to guarantee $\sum_c \text{YLD}_{a,c}^{\text{adj}} = N_a\,\overline{\text{DW}}_a^{\text{comb}} \le N_a$. Optional synthetic-cohort microsimulation is also supported.
-- **10,000-draw Monte Carlo UIs:** Moment-matched Gamma draws for deaths ($D_{a,c}^{(r)}$) and Beta draws for prevalence ($p_{a,c}^{(r)}$) and across-age shared cause disability weights ($\text{DW}_c^{(r)}$). Computes point estimate, Welford posterior mean and Bessel ($R-1$) SD, median, and Hyndman–Fan Type 7 95% UI $[Q(0.025), Q(0.975)]$ across all cause, age, and grand-total series (213 series on the 20×50 grid).
+- **Abridged period life table:** Computes ${}_{n_a}m_{x_a} = D_a/P_a$, Keyfitz/Preston separation factors ${}_{n_a}a_{x_a}$, ${}_{n_a}q_{x_a}$, $l_x$, ${}_nd_x$, ${}_nL_x$, reverse Neumaier $T_x$, and $e_x = T_x / l_x$. Analytical Chiang variance propagates $\operatorname{Var}({}_nq_x) = {}_nq_x^2(1 - {}_nq_x)/D_x$ under both strict Chiang ($\operatorname{Var}(e_\omega) = 0$) and Chiang–Silcocks / USALEEP ($\operatorname{Var}(e_\omega) = 1/(D_\omega m_\omega^2)$) modes.
+- **YLL:** Evaluates the 23-knot GBD 2010 standard reference life table ($e^*(0) = 86.02\text{ yr}$, $e^*(105) = 1.56\text{ yr}$; piecewise linear interpolation): $\text{YLL}_{a,c} = D_{a,c}\,e^*(\tilde{x}_a)$, plus optional generalized GBD 1990 discounting and age weighting ($r, K, \beta, C$).
+- **YLD & multiplicative comorbidity:** Exact analytical expected combined disability weight $\overline{\text{DW}}_a^{\text{comb}} = 1 - \prod_{c}(1 - p_{a,c}\text{DW}_c)$ evaluated via $-\operatorname{expm1}(\sum_c \ln(1 - p_{a,c}\text{DW}_c))$, proportionally attributed via $\kappa_a = \overline{\text{DW}}_a^{\text{comb}} / \sum_c p_{a,c}\text{DW}_c$ so $\sum_c \text{YLD}_{a,c}^{\text{adj}} = N_a\,\overline{\text{DW}}_a^{\text{comb}} \le N_a$. Synthetic-cohort microsimulation is also supported.
+- **10,000-draw Monte Carlo UIs:** Moment-matched Gamma draws for deaths ($D_{a,c}^{(r)}$) and Beta draws for prevalence ($p_{a,c}^{(r)}$) and across-age shared cause disability weights ($\text{DW}_c^{(r)}$). Summarizes point estimate, Welford posterior mean and Bessel ($R-1$) SD, median, and Hyndman–Fan Type 7 95% UI $[Q(0.025), Q(0.975)]$ across all 213 cause, age, and grand-total series.
 
 ---
 
@@ -145,7 +145,7 @@ Following Murray et al. (2012, *Lancet*), Salomon et al. (2012, *Lancet*), Chian
 cargo build --release
 ```
 
-This compiles `target/release/qaly` using only the Rust standard library (verified with `rustc 1.101.0`, Rust 2021 edition, LTO `fat`, `codegen-units = 1`). No network access or package downloads are required.
+Compiles `target/release/qaly` using only the Rust standard library (`rustc 1.101.0`, Rust 2021 edition, `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`). No network access or external crates are required.
 
 ### CLI Commands
 
@@ -153,20 +153,20 @@ This compiles `target/release/qaly` using only the Rust standard library (verifi
 # Self-contained synthetic demo (EQ-5D-5L, ALDVMM MLE, and GBD 10,000-draw MC)
 ./target/release/qaly demo
 
-# Estimate primary model on a CSV dataset (auto-detects aldvmm/daly/eq5d/usaleep/places)
+# Estimate primary model on CSV data (auto-detects aldvmm, daly, eq5d, usaleep, or places)
 ./target/release/qaly estimate --input benchmarks/data/scale.csv --output out/estimate.json --threads 8
 
 # Run exact parity suite and write machine-readable JSON
 ./target/release/qaly parity --input benchmarks/data/parity.csv --output out/parity.json
 
-# Cold + warm benchmark timing with median_ms and key estimates
+# Cold + warm end-to-end benchmark timing and key estimates
 ./target/release/qaly bench --input benchmarks/data/scale.csv --runs 3 --threads 8 --output out/bench.json
 
 # Utility subcommands
 ./target/release/qaly tariffs --country us
 ./target/release/qaly score --country us --state 21231
 ./target/release/qaly ref-lt
-./target/release/qaly aldvmm --csv benchmarks/data/parity.csv --y y --x x1,x2,x3 --components 3
+./target/release/qaly aldvmm --csv benchmarks/data/parity.csv --y y --x x1,x2,x3 --w w1,w2 --components 3
 ./target/release/qaly daly --csv benchmarks/data/daly_20x50.csv --draws 10000 --threads 8
 ```
 
@@ -195,15 +195,15 @@ fn main() -> QalyResult<()> {
 
     // 2. ALDVMM MLE with structural gap bounds (Psi_1 = -0.573, Psi_2 = 0.943)
     let (psi1, psi2) = us.aldvmm_bounds();
-    let cfg = AldvmmConfig {
+    let _cfg = AldvmmConfig {
         n_components: 3,
         lower_limit: Some(psi1),
         upper_gap_limit: psi2,
         n_restarts: 5,
         ..AldvmmConfig::default()
     };
-    // Assuming observed utilities `y: Vec<f64>` and design matrices `x: Matrix`, `w: Matrix`:
-    // let fit = fit_aldvmm(&y, &x, &w, &cfg)?;
+    // Given observed utilities `y: Vec<f64>` and design matrices `x: Matrix`, `w: Matrix`:
+    // let fit = fit_aldvmm(&y, &x, &w, &_cfg)?;
     // let pred = predict_aldvmm(&fit, &x, &w, true)?; // includes Delta-Method SEs
 
     // 3. GBD 2010 DALY + 10,000-draw Monte Carlo UIs
@@ -232,78 +232,11 @@ fn main() -> QalyResult<()> {
 }
 ```
 
-*(For a runnable end-to-end call to `fit_aldvmm` and `predict_aldvmm`, see [`crates/qaly-cli/src/main.rs`](crates/qaly-cli/src/main.rs) and [`crates/qaly-core/tests/integration_tests.rs`](crates/qaly-core/tests/integration_tests.rs).)*
+For full runnable replications (including `fit_aldvmm` and `predict_aldvmm`), see [`examples/phd_replication.rs`](examples/phd_replication.rs), [`crates/qaly-cli/src/main.rs`](crates/qaly-cli/src/main.rs), and [`crates/qaly-core/tests/integration_tests.rs`](crates/qaly-core/tests/integration_tests.rs).
 
 ### Zero-Dependency Wrappers for Python, R, and Stata
 
-Economics and health-economics users can invoke the compiled `qaly` binary (`cargo build --release`) directly from Python, R, or Stata with zero additional Rust crates or compilation toolchains. Each wrapper auto-discovers `qaly` from `QALY_BIN`, `CARGO_TARGET_DIR`, `./target/release/qaly`, or `PATH`, marshals in-memory data via temporary CSV/JSON at full IEEE-754 double precision, and returns native objects.
-
-#### Python ([`wrappers/python/qaly_py.py`](wrappers/python/qaly_py.py))
-
-Requires only the Python standard library and `numpy` (`pandas.DataFrame` inputs are also accepted via duck typing). Returns typed dataclasses (`AldvmmResult`, `DalyResult`, `Eq5dResult`) backed by `numpy.ndarray` (`float64`).
-
-```python
-from wrappers.python.qaly_py import compute_daly, fit_aldvmm, score_eq5d, summarize_eq5d
-
-# Single-state and batch EQ-5D-5L scoring
-u = score_eq5d(21231, country="us")        # 0.738
-eq = summarize_eq5d([11111, 21231, 55555]) # eq.means -> NumPy array [US, UK, DE]
-
-# 3-component ALDVMM MLE from CSV or directly from NumPy arrays: fit_aldvmm(y, X, W)
-fit = fit_aldvmm(csv_path="benchmarks/data/parity.csv", components=3, restarts=5, threads=4)
-print(fit.summary())
-# fit.theta, fit.betas, fit.deltas, fit.std_errors_sandwich_dof -> np.ndarray
-
-# GBD 20x50 DALY + Monte Carlo 95% UIs
-daly = compute_daly(csv_path="benchmarks/data/daly_20x50.csv", draws=1000, threads=4)
-```
-
-Run built-in doctests or the end-to-end example:
-
-```bash
-python3 -m doctest -v wrappers/python/qaly_py.py
-python3 wrappers/python/qaly_py.py
-```
-
-#### R ([`wrappers/r/qaly.R`](wrappers/r/qaly.R))
-
-Uses `data.table::fwrite` for fast CSV marshaling and includes an embedded base-R RFC 8259 JSON parser (using `jsonlite` when available, zero extra CRAN installs required). Returns tidy S3 lists and `data.frame`s (`coefficients`, `glance`, `by_cause`, `monte_carlo`).
-
-```r
-source("wrappers/r/qaly.R")
-
-qaly_score(21231, country = "us")  # 0.738
-df <- data.table::fread("benchmarks/data/parity.csv")
-fit <- qaly_aldvmm(df, y = "y", x = c("x1", "x2", "x3"), w = c("w1", "w2"),
-                   components = 3L, restarts = 5L, threads = 4L)
-print(fit)            # tidy coefficient table
-head(fit$coefficients) # data.frame with Hessian, sandwich, and DOF-sandwich SEs
-
-daly_df <- data.table::fread("benchmarks/data/daly_20x50.csv")
-daly <- qaly_daly(daly_df, draws = 1000L, threads = 4L)
-head(daly$by_cause)
-```
-
-#### Stata ([`wrappers/stata/qaly.ado`](wrappers/stata/qaly.ado))
-
-Drop `wrappers/stata` onto your `adopath` (zero SSC packages required; JSON parsing runs in built-in Mata). Marshals the active estimation sample via `export delimited` + `shell` and posts standard `e()` estimation results for ALDVMM (compatible with `ereturn display`, `_b[]`, `_se[]`) and `r()` scalars/matrices for DALY and EQ-5D-5L.
-
-```stata
-adopath ++ "wrappers/stata"
-
-* 1. ALDVMM MLE -> posts e(b), e(V), e(ll), e(aic), e(bic), e(betas), e(sigmas), e(deltas), e(se_sandwich_dof)
-import delimited "benchmarks/data/parity.csv", clear
-qaly y x1 x2 x3, prob(w1 w2) components(3) country(us) restarts(5) threads(4)
-ereturn list
-
-* 2. GBD DALY + Monte Carlo UIs -> posts r(total_yll), r(total_yld), r(total_daly), r(daly_ui_lower_95), r(by_cause)
-import delimited "benchmarks/data/daly_20x50.csv", clear
-qaly, mode(daly) draws(1000) threads(4)
-return list
-
-* 3. EQ-5D-5L single-state score & batch summary -> posts r(utility) / r(us_mean), r(uk_mean), r(de_mean)
-qaly, mode(score) state(21231) country(us)
-```
+The compiled `qaly` binary can also be invoked directly from Python ([`wrappers/python/qaly_py.py`](wrappers/python/qaly_py.py)), R ([`wrappers/r/qaly.R`](wrappers/r/qaly.R)), and Stata ([`wrappers/stata/qaly.ado`](wrappers/stata/qaly.ado)) with zero additional Rust crates. Each wrapper auto-discovers `qaly` (`QALY_BIN`, `CARGO_TARGET_DIR`, `./target/release/qaly`, or `PATH`) and marshals IEEE-754 double-precision data via temporary CSV/JSON.
 
 ---
 
@@ -311,27 +244,27 @@ qaly, mode(score) state(21231) country(us)
 
 ### Cross-Engine Parity Summary (Rust, Python 3.12, R 4.6.2, StataNow 19.5 SE)
 
-- **Rust vs. Python 3.12.3 NumPy/SciPy (`benchmarks/parity_summary.json`):** **73 / 73 checks PASSED** (`all_passed: true`).
-- **Four-engine cross-verification (`benchmarks/results.json`):** All four engines agree well inside target tolerances across EQ-5D-5L, QALY AUC, Chiang abridged life tables, GBD 20×50 deterministic DALY, `parity.csv`, and `scale.csv`.
+- **Rust vs. Python 3.12.3 NumPy/SciPy (`benchmarks/parity_summary.json`):** **73 / 73 checks PASSED** (`all_passed: true`; max diff `3.638e-12` on EQ-5D-5L/GBD, `5.484e-12` on ALDVMM MLE).
+- **Four-engine cross-verification (`benchmarks/results.json`):** All four engines agree well inside the parity targets (`<= 1e-10` for EQ-5D-5L/GBD; `<= 1e-7` for ALDVMM MLE).
 
 | Check | Comparison | `max_abs_diff` | Target Tolerance | Status |
 |---|---|---:|---:|---|
 | EQ-5D-5L probes (US, UK, DE) & QALY AUC (0%, 3%) | Rust / R 4.6.2 / StataNow vs. Python | `0.0` | `<= 1e-10` | PASS |
-| EQ-5D-5L 3,125-state means (US / UK / DE) | Rust vs. Python | `4.996e-16` | `<= 1e-10` | PASS |
+| EQ-5D-5L 3,125-state means (US / UK / DE) | Rust vs. Python | `3.608e-16` / `7.772e-16` / `0.0` | `<= 1e-10` | PASS |
 | Abridged life table (20 groups: $e_x$ / $\text{SE}(e_x)$) | Rust vs. Python | `1.421e-14` / `1.388e-17` | `<= 1e-10` | PASS |
 | Abridged life table (20 groups: $e_x$ / $\text{SE}(e_x)$) | R 4.6.2 / StataNow vs. Python | `0.0` / `1.388e-17` | `<= 1e-10` | PASS |
 | GBD 20×50 deterministic totals / per-cause YLL & YLD | Rust vs. Python | `0.0` / `3.638e-12` | `<= 1e-10` | PASS |
-| GBD 20×50 deterministic total DALY | R 4.6.2 vs. Python / StataNow vs. Python | `2.328e-10` (`3.351e-16` rel.) | `<= 1e-10` rel. | PASS |
+| GBD 20×50 deterministic total DALY | R 4.6.2 / StataNow vs. Python | `2.328e-10` (`3.351e-16` rel.) | `<= 1e-10` rel. | PASS |
 | Real CDC USALEEP $e_0$ mean / PLACES total YLD | Rust vs. Python | `1.847e-13` / `0.0` | `<= 1e-10` | PASS |
-| ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust vs. Python | `1.137e-13` / `1.329e-11` / `2.081e-12` | `<= 1e-7` | PASS |
-| ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | R 4.6.2 vs. Python | `1.137e-12` / `8.649e-14` / `3.651e-12` | `<= 1e-7` | PASS |
-| ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | StataNow vs. Python | `1.137e-12` / `8.704e-14` / `3.331e-12` | `<= 1e-7` | PASS |
-| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`b2`) vs. Python (`b2`) | `0.0` / `8.971e-14` / `2.937e-13` | `<= 1e-7` | PASS |
-| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`m5`) vs. R 4.6.2 (`m5`) | `5.821e-11` / `1.110e-16` / `2.857e-13` | `<= 1e-7` | PASS |
-| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`mm4`) vs. StataNow (`mm4`) | `6.003e-11` / `2.498e-16` / `4.912e-13` | `<= 1e-7` | PASS |
-| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`m4`) vs. Python (`m4`) | `3.638e-12` / `3.388e-13` / `2.424e-13` | `<= 1e-7` | PASS |
+| ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust vs. Python (`b2`) | `1.137e-13` / `8.710e-14` / `5.484e-12` | `<= 1e-7` | PASS |
+| ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | R 4.6.2 vs. Python (`b2`) | `1.137e-12` / `8.649e-14` / `3.651e-12` | `<= 1e-7` | PASS |
+| ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | StataNow vs. Python (`b2`) | `1.137e-12` / `8.704e-14` / `3.331e-12` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`b2`) vs. Python (`b2`) | `0.0` / `8.982e-14` / `5.597e-13` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`m5`) vs. R 4.6.2 (`m5`) | `5.639e-11` / `2.220e-16` / `5.080e-13` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`mm4`) vs. StataNow (`mm4`) | `5.821e-11` / `2.220e-16` / `3.865e-13` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`m4`) vs. Python (`m4`) | `1.819e-12` / `3.388e-13` / `2.998e-13` | `<= 1e-7` | PASS |
 
-**Cross-architecture Rust determinism (`scale.csv` across `mm4`, `m5`, `m4`, `ms5`):** `0.0` difference on $\ell(\hat{\boldsymbol{\theta}})$, `<= 2.220e-16` on $\hat{\boldsymbol{\theta}}$, and `<= 1.646e-13` on DOF-corrected sandwich SEs (`mm4` vs. `m5` and `mm4` vs. `m4` are bit-for-bit `0.0` across all three metrics).
+**Cross-architecture Rust determinism (`scale.csv` across `mm4`, `m5`, `m4`, `ms5`):** `mm4`, `m5`, and `m4` agree to `0.0` (bit-for-bit) on $\ell(\hat{\boldsymbol{\theta}})$, $\hat{\boldsymbol{\theta}}$, and DOF-corrected sandwich SEs; `ms5` agrees with them to `1.819e-12` on $\ell$, `2.220e-16` on $\hat{\boldsymbol{\theta}}$, and `1.677e-13` on SEs.
 
 ### Running Local CI & Parity Checks
 
@@ -341,13 +274,13 @@ All CI is 100% local (zero `.github/workflows/` files). Run the 4-gate ship chec
 bash scripts/verify.sh
 ```
 
-Gates executed by `scripts/verify.sh`:
+Gates executed by [`scripts/verify.sh`](scripts/verify.sh):
 1. Confirm zero files exist under `.github/workflows/`.
 2. `cargo fmt --all -- --check`
 3. `cargo clippy --workspace --all-targets -- -D warnings`
-4. `cargo test --workspace --release` (51 tests across CLI, core verification, and Stage 7 audit regressions).
+4. `cargo test --workspace --release`
 
-To regenerate the Rust-vs-Python parity table locally:
+To regenerate the Rust-vs-Python parity suite locally:
 
 ```bash
 python3 benchmarks/compare_parity.py
@@ -357,13 +290,12 @@ python3 benchmarks/compare_parity.py
 
 ## Honest Limitations & Engineering Notes
 
-- **Where Rust wins most:** Multi-core ALDVMM MLE (**2.23x–7.26x** faster than vectorized NumPy/SciPy on the same host; **5.93x** faster than R 4.6.2 on `m5`; **13.27x** faster than StataNow 19.5 SE on `mm4`), large-scale Monte Carlo UI propagation (**4.94x–9.73x** vs. NumPy/SciPy), and resident memory (**6.41x–15.97x** lower RSS than Python on `b2`).
-- **Single-core vs. multi-core scaling:** On 1 thread on `b2`, `daly_20x50_mc10k` runs in `868.12 ms` versus NumPy's `741.48 ms` (**0.85x**) because NumPy's C-level SIMD vectorized Gamma/Beta draws outperform scalar per-draw loops on a compact 20×50 grid; `scale.csv` runs in `6,951.48 ms` versus BLAS-backed NumPy/SciPy's `7,727.95 ms` (**1.11x**). Enabling `std::thread::scope` across 16 threads flips these to **4.94x** (`150.01 ms`) and **7.26x** (`1,064.05 ms`), respectively, while preserving bit-exact reproducibility across thread counts.
-- **Thermal variance on fanless laptops:** On fanless `m4` (MacBook Air M4), `scale.csv` Rust warm runs ranged from `1,416.81 ms` to `2,014.50 ms` (median `1,820.09 ms`), reflecting thermal throttling compared to actively cooled `b2` and `ms5` (`[606.41, 744.67, 599.83] ms`).
-- **No BLAS/LAPACK:** Pure Rust dense LU/Cholesky excels for ALDVMM workloads where $N \gg K$ ($K \approx 20\text{--}60$ parameters) because row-wise likelihood and gradient evaluations dominate $K^3$ factorization. Very high-dimensional Hessians ($K > 500$) would favor vendor BLAS/LAPACK.
+- **Where Rust wins most:** Multi-core ALDVMM MLE (**4.62x** faster than vectorized NumPy/SciPy on `m4`, **10.51x** on `b2`; **8.77x** faster than R 4.6.2 on `m5`; **22.79x** faster than StataNow 19.5 SE on `mm4`), 10,000-draw Monte Carlo UIs (**20.35x–20.51x** vs. Python on `b2`), and resident memory (**4.42x–16.08x** lower RSS than Python on `b2`).
+- **Single-core vs. multi-core scaling:** On `b2`, even single-threaded Rust beats Python on both `scale.csv` (`5,952.13 ms` vs. `11,290.10 ms`, **1.90x**) and `daly_20x50_mc10k` (`488.62 ms` vs. `1,680.10 ms`, **3.44x**). Enabling `std::thread::scope` across 16 threads extends those gains to **10.51x** (`1,074.73 ms`) and **20.51x** (`81.93 ms`), respectively, with bit-exact reproducibility across thread counts. Across Apple Silicon hosts (`mm4`, `m4`, `m5`, `ms5`), multi-core scaling ranges from **3.72x** to **5.90x**.
+- **Engine convergence & measurement notes:** In `benchmarks/results.json`, `rust_b2` and `rust_parity` are `null` (covered instead via [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json)); `stata_mm4` ran 1 full `scale.csv` iteration instead of 3 to stay inside the 60s Stata SE timeout and flagged `converged: false` despite `grad_inf_norm = 3.09e-11`; `python_m4` flagged `converged: false` on `parity.csv` (`2.69e-8`) and `scale.csv` (`1.98e-8`) against SciPy's `1e-8` tolerance despite `3.39e-13` parameter parity.
+- **No BLAS/LAPACK:** Pure Rust dense LU/Cholesky excels when $N \gg K$ ($K \approx 20\text{--}60$), where row-wise likelihood and gradient evaluations dominate $O(K^3)$ matrix inversion. Very high-dimensional parameter spaces ($K > 500$) would favor vendor BLAS/LAPACK.
 - **Structural gap validation & exact $\Psi_2$:** Observations strictly inside the forbidden gap $(\Psi_2 + \tau, y_{\max} - \tau)$ return `QalyError::InvalidParameter` unless gap-free Tobit mode ($\Psi_2 = y_{\max}$) is explicitly configured. Discrete next-best states sitting exactly at $y_i = \Psi_2$ (e.g., US `11112` at `0.943`) are classified as Interior, matching Hernández Alava & Wailoo (2015).
-- **Non-convex mixture likelihood:** Default `--restarts 5` reliably finds the global mode on well-separated components; severely overlapping mixtures or small samples may benefit from increasing `--restarts`.
-- **Tariff coverage & `results.json` schema note:** Built-in national tariffs cover US, UK/England, and Germany (other countries require `ValueSet::custom`). In `benchmarks/results.json`, `rust_b2` and `rust_parity` are `null`; the full 6-workload `b2` Rust timings and 73-check parity suite live in [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), paired with the exact same `python_b2` run.
+- **Non-convex mixture likelihood:** Default `--restarts 5` reliably locates the global mode on well-separated components; severely overlapping mixtures or small samples may benefit from increasing `--restarts`. Built-in national tariffs cover US, UK/England, and Germany (other countries require `ValueSet::custom`).
 
 ---
 
@@ -375,6 +307,8 @@ qaly-rs/
 ├── crates/
 │   ├── qaly-core/              # Pure std library: eq5d, aldvmm, gbd, linalg, rng, io, error
 │   └── qaly-cli/               # Zero-dep CLI binary `qaly` (estimate, parity, bench, demo, ...)
+├── examples/
+│   └── phd_replication.rs      # Worked PhD replication, Monte Carlo study & LaTeX tables
 ├── wrappers/
 │   ├── python/qaly_py.py       # Zero-extra-crate Python/NumPy wrapper + doctests
 │   ├── r/qaly.R                # Tidy R wrapper using data.table::fwrite + base JSON fallback

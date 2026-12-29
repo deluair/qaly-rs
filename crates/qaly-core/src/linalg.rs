@@ -141,14 +141,34 @@ impl Matrix {
         Ok(&self.data[start..start + self.cols])
     }
 
-    /// Returns the transpose `self^T`.
+    /// Returns the transpose `self^T` using cache-blocked 16x16 tiles for large matrices.
     pub fn transpose(&self) -> QalyResult<Self> {
         let mut out = Self::zeros(self.cols, self.rows)?;
-        for r in 0..self.rows {
-            let row_off = r * self.cols;
-            for c in 0..self.cols {
-                out.data[c * self.rows + r] = self.data[row_off + c];
+        const TILE: usize = 16;
+        if self.rows * self.cols < 4_096 {
+            for r in 0..self.rows {
+                let row_off = r * self.cols;
+                for c in 0..self.cols {
+                    out.data[c * self.rows + r] = self.data[row_off + c];
+                }
             }
+            return Ok(out);
+        }
+        let mut r0 = 0;
+        while r0 < self.rows {
+            let r_end = (r0 + TILE).min(self.rows);
+            let mut c0 = 0;
+            while c0 < self.cols {
+                let c_end = (c0 + TILE).min(self.cols);
+                for r in r0..r_end {
+                    let row_off = r * self.cols;
+                    for c in c0..c_end {
+                        out.data[c * self.rows + r] = self.data[row_off + c];
+                    }
+                }
+                c0 += TILE;
+            }
+            r0 += TILE;
         }
         Ok(out)
     }
@@ -198,7 +218,78 @@ impl Matrix {
         Ok(out)
     }
 
-    /// Computes matrix-matrix product `self * rhs` with 4x-unrolled row AXPY kernels.
+    /// Computes matrix-matrix product `self * rhs` into a pre-allocated output matrix
+    /// using cache-blocked/tiled `i-k-j` loops (`32 x 32 x 64`) and 4x-unrolled row AXPY kernels.
+    pub fn matmul_into(&self, rhs: &Self, out: &mut Self) -> QalyResult<()> {
+        if self.cols != rhs.rows {
+            return Err(QalyError::DimensionMismatch {
+                context: "Matrix::matmul_into(rhs)",
+                expected: format!("rhs.rows == {}", self.cols),
+                actual: rhs.rows.to_string(),
+            });
+        }
+        if out.rows != self.rows || out.cols != rhs.cols {
+            return Err(QalyError::DimensionMismatch {
+                context: "Matrix::matmul_into(out)",
+                expected: format!("{} x {}", self.rows, rhs.cols),
+                actual: format!("{} x {}", out.rows, out.cols),
+            });
+        }
+        let m = self.rows;
+        let k_dim = self.cols;
+        let n = rhs.cols;
+        out.data.fill(0.0);
+
+        if m * k_dim * n < 4_096 {
+            for i in 0..m {
+                let out_row = &mut out.data[i * n..(i + 1) * n];
+                for k in 0..k_dim {
+                    let aik = self.data[i * k_dim + k];
+                    if aik == 0.0 {
+                        continue;
+                    }
+                    let rhs_row = &rhs.data[k * n..(k + 1) * n];
+                    axpy_unrolled4(aik, rhs_row, out_row);
+                }
+            }
+            return Ok(());
+        }
+
+        // L1-resident cache blocking (32 x 32 x 64 => RHS tile = 16 KB, out tile = 16 KB).
+        const BM: usize = 32;
+        const BK: usize = 32;
+        const BN: usize = 64;
+        let mut i0 = 0;
+        while i0 < m {
+            let i_end = (i0 + BM).min(m);
+            let mut k0 = 0;
+            while k0 < k_dim {
+                let k_end = (k0 + BK).min(k_dim);
+                let mut j0 = 0;
+                while j0 < n {
+                    let j_end = (j0 + BN).min(n);
+                    for i in i0..i_end {
+                        let out_tile = &mut out.data[i * n + j0..i * n + j_end];
+                        let a_row_off = i * k_dim;
+                        for k in k0..k_end {
+                            let aik = self.data[a_row_off + k];
+                            if aik == 0.0 {
+                                continue;
+                            }
+                            let rhs_tile = &rhs.data[k * n + j0..k * n + j_end];
+                            axpy_unrolled4(aik, rhs_tile, out_tile);
+                        }
+                    }
+                    j0 += BN;
+                }
+                k0 += BK;
+            }
+            i0 += BM;
+        }
+        Ok(())
+    }
+
+    /// Computes matrix-matrix product `self * rhs` with cache-blocked/tiled 4x-unrolled row AXPY kernels.
     pub fn matmul(&self, rhs: &Self) -> QalyResult<Self> {
         if self.cols != rhs.rows {
             return Err(QalyError::DimensionMismatch {
@@ -208,17 +299,7 @@ impl Matrix {
             });
         }
         let mut out = Self::zeros(self.rows, rhs.cols)?;
-        for i in 0..self.rows {
-            let out_row = &mut out.data[i * rhs.cols..(i + 1) * rhs.cols];
-            for k in 0..self.cols {
-                let aik = self.data[i * self.cols + k];
-                if aik == 0.0 {
-                    continue;
-                }
-                let rhs_row = &rhs.data[k * rhs.cols..(k + 1) * rhs.cols];
-                axpy_unrolled4(aik, rhs_row, out_row);
-            }
-        }
+        self.matmul_into(rhs, &mut out)?;
         Ok(out)
     }
 
@@ -999,6 +1080,52 @@ pub(crate) fn log_sum_exp_small(values: &[f64]) -> QalyResult<f64> {
     let mut s = 0.0_f64;
     for &v in values {
         s += (v - max_val).exp();
+    }
+    Ok(max_val + s.ln())
+}
+
+/// Fused single-pass log-sum-exp and softmax probability evaluation into `probs_out`,
+/// eliminating the redundant second wave of `.exp()` calls per observation.
+#[inline]
+pub(crate) fn softmax_and_lse_small(values: &[f64], probs_out: &mut [f64]) -> QalyResult<f64> {
+    let len = values.len();
+    if len == 0 {
+        return Err(QalyError::EmptyInput {
+            context: "softmax_and_lse_small",
+        });
+    }
+    if len > 8 {
+        let lse = log_sum_exp(values)?;
+        if lse.is_finite() {
+            for (dst, &v) in probs_out[..len].iter_mut().zip(values.iter()) {
+                *dst = (v - lse).exp();
+            }
+        }
+        return Ok(lse);
+    }
+    let mut max_val = f64::NEG_INFINITY;
+    for &v in values {
+        if v.is_nan() {
+            return Err(QalyError::NonFiniteValue {
+                context: "softmax_and_lse_small",
+            });
+        }
+        if v > max_val {
+            max_val = v;
+        }
+    }
+    if !max_val.is_finite() {
+        return Ok(max_val);
+    }
+    let mut s = 0.0_f64;
+    for (dst, &v) in probs_out[..len].iter_mut().zip(values.iter()) {
+        let e = (v - max_val).exp();
+        *dst = e;
+        s += e;
+    }
+    let inv_s = 1.0 / s;
+    for dst in &mut probs_out[..len] {
+        *dst *= inv_s;
     }
     Ok(max_val + s.ln())
 }
@@ -1901,4 +2028,173 @@ pub fn quantile_type7_sorted(sorted: &[f64], prob: f64) -> QalyResult<f64> {
         });
     }
     Ok((1.0 - frac) * lo + frac * hi)
+}
+
+/// Computes an exact Hyndman–Fan Type 7 quantile on an **unsorted** slice in expected `O(n)`
+/// time via `select_nth_unstable_by` without performing a full `O(n log n)` sort.
+#[inline]
+pub(crate) fn quantile_type7_select(values: &mut [f64], prob: f64) -> QalyResult<f64> {
+    let n = values.len();
+    if n == 0 {
+        return Err(QalyError::EmptyInput {
+            context: "quantile_type7_select",
+        });
+    }
+    if n == 1 {
+        if !values[0].is_finite() {
+            return Err(QalyError::NonFiniteValue {
+                context: "quantile_type7_select",
+            });
+        }
+        return Ok(values[0]);
+    }
+    let h = prob * ((n - 1) as f64);
+    let idx = h.floor() as usize;
+    let frac = h - (idx as f64);
+    let (_, lo_ref, right) = values.select_nth_unstable_by(idx, f64::total_cmp);
+    let lo = *lo_ref;
+    if frac == 0.0 || idx + 1 >= n {
+        if !lo.is_finite() {
+            return Err(QalyError::NonFiniteValue {
+                context: "quantile_type7_select",
+            });
+        }
+        return Ok(lo);
+    }
+    let mut hi = right[0];
+    for &v in &right[1..] {
+        if v.total_cmp(&hi).is_lt() {
+            hi = v;
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return Err(QalyError::NonFiniteValue {
+            context: "quantile_type7_select",
+        });
+    }
+    Ok((1.0 - frac) * lo + frac * hi)
+}
+
+/// Computes `(mean, sample_sd, q025, median, q975)` in `O(n)` expected time using
+/// division-free 4x-unrolled two-pass moments and partial quickselect (zero full sort).
+pub fn summary_mean_sd_ui95_unsorted(values: &mut [f64]) -> QalyResult<(f64, f64, f64, f64, f64)> {
+    let n = values.len();
+    if n == 0 {
+        return Err(QalyError::EmptyInput {
+            context: "summary_mean_sd_ui95_unsorted",
+        });
+    }
+    let (chunks, rem) = values.as_chunks::<4>();
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    for c in chunks {
+        s0 += c[0];
+        s1 += c[1];
+        s2 += c[2];
+        s3 += c[3];
+    }
+    let mut sr = 0.0_f64;
+    for &v in rem {
+        sr += v;
+    }
+    let total = ((s0 + s1) + (s2 + s3)) + sr;
+    if !total.is_finite() {
+        return Err(QalyError::NonFiniteValue {
+            context: "summary_mean_sd_ui95_unsorted",
+        });
+    }
+    let mean = total / (n as f64);
+
+    let sd = if n < 2 {
+        0.0
+    } else {
+        let mut v0 = 0.0_f64;
+        let mut v1 = 0.0_f64;
+        let mut v2 = 0.0_f64;
+        let mut v3 = 0.0_f64;
+        for c in chunks {
+            let d0 = c[0] - mean;
+            let d1 = c[1] - mean;
+            let d2 = c[2] - mean;
+            let d3 = c[3] - mean;
+            v0 += d0 * d0;
+            v1 += d1 * d1;
+            v2 += d2 * d2;
+            v3 += d3 * d3;
+        }
+        let mut vr = 0.0_f64;
+        for &v in rem {
+            let d = v - mean;
+            vr += d * d;
+        }
+        let m2 = ((v0 + v1) + (v2 + v3)) + vr;
+        if !m2.is_finite() {
+            return Err(QalyError::NonFiniteValue {
+                context: "summary_mean_sd_ui95_unsorted(var)",
+            });
+        }
+        (m2 / ((n - 1) as f64)).max(0.0).sqrt()
+    };
+
+    // Partition in ascending order: q0.025, then q0.50 on upper suffix, then q0.975 on upper suffix.
+    if n == 1 {
+        let x = values[0];
+        return Ok((mean, 0.0, x, x, x));
+    }
+    let q025 = quantile_type7_select(values, 0.025)?;
+    let idx_lo = (0.025 * ((n - 1) as f64)).floor() as usize;
+    let hi_start = (idx_lo + 1).min(n - 1);
+    let h_med = 0.50 * ((n - 1) as f64);
+    let idx_med = h_med.floor() as usize;
+    let median = if idx_med >= hi_start {
+        let sub_med = &mut values[hi_start..];
+        let local_idx = idx_med - hi_start;
+        let frac = h_med - (idx_med as f64);
+        let (_, lo_ref, right) = sub_med.select_nth_unstable_by(local_idx, f64::total_cmp);
+        let lo = *lo_ref;
+        if frac == 0.0 || right.is_empty() {
+            lo
+        } else {
+            let mut hi = right[0];
+            for &v in &right[1..] {
+                if v.total_cmp(&hi).is_lt() {
+                    hi = v;
+                }
+            }
+            (1.0 - frac) * lo + frac * hi
+        }
+    } else {
+        quantile_type7_select(values, 0.50)?
+    };
+    let med_next = (idx_med + 1).min(n - 1);
+    let h_hi = 0.975 * ((n - 1) as f64);
+    let idx_hi = h_hi.floor() as usize;
+    let q975 = if idx_hi >= med_next {
+        let sub_hi = &mut values[med_next..];
+        let local_idx = idx_hi - med_next;
+        let frac = h_hi - (idx_hi as f64);
+        let (_, lo_ref, right) = sub_hi.select_nth_unstable_by(local_idx, f64::total_cmp);
+        let lo = *lo_ref;
+        if frac == 0.0 || right.is_empty() {
+            lo
+        } else {
+            let mut hi = right[0];
+            for &v in &right[1..] {
+                if v.total_cmp(&hi).is_lt() {
+                    hi = v;
+                }
+            }
+            (1.0 - frac) * lo + frac * hi
+        }
+    } else {
+        quantile_type7_select(values, 0.975)?
+    };
+    if !q025.is_finite() || !median.is_finite() || !q975.is_finite() {
+        return Err(QalyError::NonFiniteValue {
+            context: "summary_mean_sd_ui95_unsorted(quantiles)",
+        });
+    }
+    Ok((mean, sd, q025, median, q975))
 }

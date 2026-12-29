@@ -8,7 +8,7 @@
 //! Parity target: `<= 1e-10` against published EuroQol scoring algorithms.
 
 use crate::error::{QalyError, QalyResult};
-use crate::linalg::{quantile_type7_sorted, NeumaierSum, WelfordAccumulator};
+use crate::linalg::{quantile_type7_select, NeumaierSum};
 
 /// Total number of distinct EQ-5D-5L health states (`5^5 = 3,125`).
 pub const EQ5D5L_NUM_STATES: usize = 3_125;
@@ -467,18 +467,33 @@ pub fn all_3125_states(value_set: &ValueSet) -> Vec<(HealthState, f64)> {
     out
 }
 
-/// Computes population summary statistics for a slice of EQ-5D-5L utilities.
+/// Computes population summary statistics for a slice of EQ-5D-5L utilities using
+/// division-free two-pass moments and `O(n)` partial quickselect (zero full sort).
 pub fn summarize_utilities(utilities: &[f64]) -> QalyResult<Eq5dSummary> {
-    if utilities.is_empty() {
+    let count = utilities.len();
+    if count == 0 {
         return Err(QalyError::EmptyInput {
             context: "summarize_utilities",
         });
     }
-    let mut welford = WelfordAccumulator::new();
+    let mut sum = 0.0_f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
     let mut n_full = 0_usize;
     let mut n_wtd = 0_usize;
     for &u in utilities {
-        welford.push(u)?;
+        if !u.is_finite() {
+            return Err(QalyError::NonFiniteValue {
+                context: "summarize_utilities",
+            });
+        }
+        sum += u;
+        if u < min {
+            min = u;
+        }
+        if u > max {
+            max = u;
+        }
         if (u - 1.0).abs() <= 1e-12 {
             n_full += 1;
         }
@@ -486,23 +501,21 @@ pub fn summarize_utilities(utilities: &[f64]) -> QalyResult<Eq5dSummary> {
             n_wtd += 1;
         }
     }
-    let mut sorted = utilities.to_vec();
-    sorted.sort_by(f64::total_cmp);
-
-    let count = welford.count();
-    let mean = welford.mean().ok_or(QalyError::EmptyInput {
-        context: "summarize_utilities",
-    })?;
-    let min = welford.min().ok_or(QalyError::EmptyInput {
-        context: "summarize_utilities",
-    })?;
-    let max = welford.max().ok_or(QalyError::EmptyInput {
-        context: "summarize_utilities",
-    })?;
-    let sd = welford.sample_sd().unwrap_or(0.0);
-    let q25 = quantile_type7_sorted(&sorted, 0.25)?;
-    let median = quantile_type7_sorted(&sorted, 0.50)?;
-    let q75 = quantile_type7_sorted(&sorted, 0.75)?;
+    let mean = sum / (count as f64);
+    let sd = if count < 2 {
+        0.0
+    } else {
+        let mut m2 = 0.0_f64;
+        for &u in utilities {
+            let d = u - mean;
+            m2 += d * d;
+        }
+        (m2 / ((count - 1) as f64)).max(0.0).sqrt()
+    };
+    let mut work = utilities.to_vec();
+    let q25 = quantile_type7_select(&mut work, 0.25)?;
+    let median = quantile_type7_select(&mut work, 0.50)?;
+    let q75 = quantile_type7_select(&mut work, 0.75)?;
 
     Ok(Eq5dSummary {
         count,

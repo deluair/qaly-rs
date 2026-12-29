@@ -12,7 +12,7 @@ use crate::error::{QalyError, QalyResult};
 use crate::linalg::{
     axpy_unrolled4, dot, dot_unrolled4, log_norm_cdf_and_inv_mills_lower,
     log_norm_sf_and_inv_mills_upper, log_sum_exp_small, norm_cdf_and_sf, norm_inf, norm_inv_cdf,
-    norm_pdf, norm_sf, solve_lu_flat, solve_spd_flat, Matrix, NeumaierSum,
+    norm_pdf, norm_sf, softmax_and_lse_small, solve_lu_flat, solve_spd_flat, Matrix, NeumaierSum,
 };
 use crate::rng::Xoshiro256PlusPlus;
 
@@ -393,46 +393,437 @@ fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
     dot_unrolled4(a, b)
 }
 
+/// Contiguous observation arrays partitioned once into `[Lower | Interior | Upper]`
+/// regimes so hot EM, IRLS, BFGS, Newton, Hessian, and OPG loops execute branchlessly
+/// with zero `match regime` mispredictions and zero `erfc` calls on interior rows.
+struct PartitionedData {
+    n: usize,
+    n_lo: usize,
+    n_in: usize,
+    p: usize,
+    q: usize,
+    y: Vec<f64>,
+    x_data: Vec<f64>,
+    w_data: Vec<f64>,
+    orig_indices: Vec<usize>,
+}
+
+impl PartitionedData {
+    fn from_matrices(y: &[f64], regimes: &[ObsRegime], x: &Matrix, w: &Matrix) -> Self {
+        let n = y.len();
+        let p = x.cols();
+        let q = w.cols();
+        let x_src = x.as_slice();
+        let w_src = w.as_slice();
+
+        let mut n_lo = 0_usize;
+        let mut n_in = 0_usize;
+        for &r in regimes {
+            match r {
+                ObsRegime::Lower => n_lo += 1,
+                ObsRegime::Interior => n_in += 1,
+                ObsRegime::Upper => {}
+            }
+        }
+
+        let mut y_part = vec![0.0_f64; n];
+        let mut x_part = vec![0.0_f64; n * p];
+        let mut w_part = vec![0.0_f64; n * q];
+        let mut orig_indices = vec![0_usize; n];
+
+        let mut cur_lo = 0_usize;
+        let mut cur_in = n_lo;
+        let mut cur_hi = n_lo + n_in;
+
+        for (i, &r) in regimes.iter().enumerate() {
+            let dst = match r {
+                ObsRegime::Lower => {
+                    let d = cur_lo;
+                    cur_lo += 1;
+                    d
+                }
+                ObsRegime::Interior => {
+                    let d = cur_in;
+                    cur_in += 1;
+                    d
+                }
+                ObsRegime::Upper => {
+                    let d = cur_hi;
+                    cur_hi += 1;
+                    d
+                }
+            };
+            y_part[dst] = y[i];
+            x_part[dst * p..(dst + 1) * p].copy_from_slice(&x_src[i * p..(i + 1) * p]);
+            w_part[dst * q..(dst + 1) * q].copy_from_slice(&w_src[i * q..(i + 1) * q]);
+            orig_indices[dst] = i;
+        }
+
+        Self {
+            n,
+            n_lo,
+            n_in,
+            p,
+            q,
+            y: y_part,
+            x_data: x_part,
+            w_data: w_part,
+            orig_indices,
+        }
+    }
+
+    #[inline]
+    fn lo_end(&self) -> usize {
+        self.n_lo
+    }
+
+    #[inline]
+    fn in_end(&self) -> usize {
+        self.n_lo + self.n_in
+    }
+}
+
+/// Register-friendly upper-triangle rank-1 accumulation `xty += g * yt * xi`,
+/// `xtx += g * xi * xi^T` with a loop-free fast path for `p == 4`.
+#[inline]
+fn accum_weighted_normal_eq(g: f64, yt: f64, xi: &[f64], xty_c: &mut [f64], xtx_c: &mut [f64]) {
+    let p = xi.len();
+    if p == 4 {
+        let x0 = xi[0];
+        let x1 = xi[1];
+        let x2 = xi[2];
+        let x3 = xi[3];
+        let gy = g * yt;
+        xty_c[0] += gy * x0;
+        xty_c[1] += gy * x1;
+        xty_c[2] += gy * x2;
+        xty_c[3] += gy * x3;
+        let g0 = g * x0;
+        let g1 = g * x1;
+        let g2 = g * x2;
+        let g3 = g * x3;
+        xtx_c[0] += g0 * x0;
+        xtx_c[1] += g0 * x1;
+        xtx_c[2] += g0 * x2;
+        xtx_c[3] += g0 * x3;
+        xtx_c[5] += g1 * x1;
+        xtx_c[6] += g1 * x2;
+        xtx_c[7] += g1 * x3;
+        xtx_c[10] += g2 * x2;
+        xtx_c[11] += g2 * x3;
+        xtx_c[15] += g3 * x3;
+    } else {
+        axpy_unrolled4(g * yt, xi, xty_c);
+        for r in 0..p {
+            let gxr = g * xi[r];
+            axpy_unrolled4(gxr, &xi[r..p], &mut xtx_c[r * p + r..r * p + p]);
+        }
+    }
+}
+
+/// Computes mixing probabilities `pi` (and returns `lse_nu`) using fused single-pass
+/// softmax over stack-friendly slices.
+#[inline]
+fn eval_mixing_probs(
+    wi: &[f64],
+    delta_slice: &[f64],
+    q: usize,
+    c_count: usize,
+    nu: &mut [f64],
+    pi: &mut [f64],
+) -> QalyResult<f64> {
+    if c_count == 1 {
+        pi[0] = 1.0;
+        return Ok(0.0);
+    }
+    for m in 0..(c_count - 1) {
+        nu[m] = dot_unrolled4(wi, &delta_slice[m * q..(m + 1) * q]);
+    }
+    nu[c_count - 1] = 0.0;
+    let lse_nu = softmax_and_lse_small(&nu[..c_count], &mut pi[..c_count])?;
+    if !lse_nu.is_finite() {
+        return Err(QalyError::NonFiniteValue {
+            context: "eval_mixing_probs(lse_nu)",
+        });
+    }
+    Ok(lse_nu)
+}
+
 /// Reusable contiguous flat workspace for zero-allocation ALDVMM log-likelihood and
 /// analytical score evaluations inside BFGS / line-search / finite-difference loops.
 #[derive(Clone)]
 struct LlGradWorkspace {
-    sigmas: Vec<f64>,
     inv_sigmas: Vec<f64>,
+    neg_eta_const: Vec<f64>,
     grad_local: Vec<f64>,
     grad_comp: Vec<f64>,
     grad_block: Vec<f64>,
     nu: Vec<f64>,
-    log_pi: Vec<f64>,
     pi: Vec<f64>,
-    log_f: Vec<f64>,
     d_mu: Vec<f64>,
     d_eta: Vec<f64>,
     log_joint: Vec<f64>,
+    gamma: Vec<f64>,
 }
 
 impl LlGradWorkspace {
     fn new(c_count: usize, k: usize) -> Self {
         Self {
-            sigmas: vec![0.0_f64; c_count],
             inv_sigmas: vec![0.0_f64; c_count],
+            neg_eta_const: vec![0.0_f64; c_count],
             grad_local: vec![0.0_f64; k],
             grad_comp: vec![0.0_f64; k],
             grad_block: vec![0.0_f64; k],
             nu: vec![0.0_f64; c_count],
-            log_pi: vec![0.0_f64; c_count],
             pi: vec![0.0_f64; c_count],
-            log_f: vec![0.0_f64; c_count],
             d_mu: vec![0.0_f64; c_count],
             d_eta: vec![0.0_f64; c_count],
             log_joint: vec![0.0_f64; c_count],
+            gamma: vec![0.0_f64; c_count],
         }
     }
 }
 
+/// Evaluates one observation's gradient contribution into `grad_block` using fused
+/// posterior probabilities `gamma` and mixing probabilities `pi`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn accum_ll_grad_row(
+    xi: &[f64],
+    wi: &[f64],
+    p: usize,
+    q: usize,
+    c_count: usize,
+    eta_off: usize,
+    delta_off: usize,
+    gamma: &[f64],
+    pi: &[f64],
+    d_mu: &[f64],
+    d_eta: &[f64],
+    grad_block: &mut [f64],
+) {
+    for c in 0..c_count {
+        let g = gamma[c];
+        if g > 0.0 {
+            let g_mu = g * d_mu[c];
+            let b_off = c * p;
+            axpy_unrolled4(g_mu, xi, &mut grad_block[b_off..b_off + p]);
+            grad_block[eta_off + c] += g * d_eta[c];
+        }
+        if c + 1 < c_count {
+            let diff = g - pi[c];
+            let d_off = delta_off + c * q;
+            axpy_unrolled4(diff, wi, &mut grad_block[d_off..d_off + q]);
+        }
+    }
+}
+
+#[inline]
+fn flush_grad_block(ws: &mut LlGradWorkspace, k: usize) {
+    for j in 0..k {
+        neumaier_add_in_place(
+            &mut ws.grad_local[j],
+            &mut ws.grad_comp[j],
+            ws.grad_block[j],
+        );
+        ws.grad_block[j] = 0.0;
+    }
+}
+
+/// Evaluates log-likelihood and analytical gradient over a slice of [`PartitionedData`]
+/// `[start..end)` using three branchless regime loops blocked in 256-row chunks, fused
+/// softmax (half the `.exp()` calls), hoisted `-eta - 0.5*ln(2pi)`, and zero heap allocations.
+#[allow(clippy::too_many_arguments)]
+fn eval_ll_grad_partitioned_chunk_ws(
+    start: usize,
+    end: usize,
+    part: &PartitionedData,
+    theta: &[f64],
+    config: &AldvmmConfig,
+    ws: &mut LlGradWorkspace,
+) -> QalyResult<f64> {
+    let p = part.p;
+    let q = part.q;
+    let c_count = config.n_components;
+    let k = theta.len();
+    let eta_off = c_count * p;
+    let delta_off = eta_off + c_count;
+    let psi1 = config.lower_limit.unwrap_or(f64::NEG_INFINITY);
+    let psi2 = config.upper_gap_limit;
+    let delta_slice = &theta[delta_off..];
+
+    for c in 0..c_count {
+        let eta = theta[eta_off + c];
+        if !eta.is_finite() || !(-30.0..=30.0).contains(&eta) {
+            return Err(QalyError::NonFiniteValue {
+                context: "eval_ll_grad_partitioned_chunk_ws(log_sigma)",
+            });
+        }
+        ws.inv_sigmas[c] = (-eta).exp();
+        ws.neg_eta_const[c] = -eta - HALF_LN_2PI;
+    }
+
+    let mut ll_sum = NeumaierSum::new();
+    ws.grad_local[..k].fill(0.0);
+    ws.grad_comp[..k].fill(0.0);
+    ws.grad_block[..k].fill(0.0);
+
+    let lo_end = part.lo_end();
+    let in_end = part.in_end();
+    let y_data = &part.y;
+    let x_data = &part.x_data;
+    let w_data = &part.w_data;
+    const BLOCK: usize = 256;
+
+    // 1. Lower-censored regime [max(start, 0)..min(end, lo_end))
+    let r_lo_s = start.min(lo_end);
+    let r_lo_e = end.min(lo_end);
+    let mut b_st = r_lo_s;
+    while b_st < r_lo_e {
+        let b_en = (b_st + BLOCK).min(r_lo_e);
+        for i in b_st..b_en {
+            let xi = &x_data[i * p..(i + 1) * p];
+            let wi = &w_data[i * q..(i + 1) * q];
+            let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut ws.nu, &mut ws.pi)?;
+            for c in 0..c_count {
+                let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+                let inv_s = ws.inv_sigmas[c];
+                let z1 = (psi1 - mu) * inv_s;
+                let (lf, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
+                ws.d_mu[c] = -lam * inv_s;
+                ws.d_eta[c] = -z1 * lam;
+                let nu_c = if c + 1 < c_count { ws.nu[c] } else { 0.0 };
+                ws.log_joint[c] = (nu_c - lse_nu) + lf;
+            }
+            let ell_i = softmax_and_lse_small(&ws.log_joint[..c_count], &mut ws.gamma[..c_count])?;
+            if !ell_i.is_finite() {
+                return Err(QalyError::NonFiniteValue {
+                    context: "eval_ll_grad_partitioned_chunk_ws(lo)",
+                });
+            }
+            ll_sum.add(ell_i);
+            accum_ll_grad_row(
+                xi,
+                wi,
+                p,
+                q,
+                c_count,
+                eta_off,
+                delta_off,
+                &ws.gamma,
+                &ws.pi,
+                &ws.d_mu,
+                &ws.d_eta,
+                &mut ws.grad_block,
+            );
+        }
+        flush_grad_block(ws, k);
+        b_st = b_en;
+    }
+
+    // 2. Interior uncensored regime (zero special-function calls, hoisted constants)
+    let r_in_s = start.max(lo_end).min(in_end);
+    let r_in_e = end.max(lo_end).min(in_end);
+    let mut b_st = r_in_s;
+    while b_st < r_in_e {
+        let b_en = (b_st + BLOCK).min(r_in_e);
+        for i in b_st..b_en {
+            let xi = &x_data[i * p..(i + 1) * p];
+            let wi = &w_data[i * q..(i + 1) * q];
+            let yi = y_data[i];
+            let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut ws.nu, &mut ws.pi)?;
+            for c in 0..c_count {
+                let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+                let inv_s = ws.inv_sigmas[c];
+                let z = (yi - mu) * inv_s;
+                let z2 = z * z;
+                let lf = ws.neg_eta_const[c] - 0.5 * z2;
+                ws.d_mu[c] = z * inv_s;
+                ws.d_eta[c] = z2 - 1.0;
+                let nu_c = if c + 1 < c_count { ws.nu[c] } else { 0.0 };
+                ws.log_joint[c] = (nu_c - lse_nu) + lf;
+            }
+            let ell_i = softmax_and_lse_small(&ws.log_joint[..c_count], &mut ws.gamma[..c_count])?;
+            if !ell_i.is_finite() {
+                return Err(QalyError::NonFiniteValue {
+                    context: "eval_ll_grad_partitioned_chunk_ws(in)",
+                });
+            }
+            ll_sum.add(ell_i);
+            accum_ll_grad_row(
+                xi,
+                wi,
+                p,
+                q,
+                c_count,
+                eta_off,
+                delta_off,
+                &ws.gamma,
+                &ws.pi,
+                &ws.d_mu,
+                &ws.d_eta,
+                &mut ws.grad_block,
+            );
+        }
+        flush_grad_block(ws, k);
+        b_st = b_en;
+    }
+
+    // 3. Upper-censored / full-health gap regime
+    let r_hi_s = start.max(in_end);
+    let r_hi_e = end.max(in_end);
+    let mut b_st = r_hi_s;
+    while b_st < r_hi_e {
+        let b_en = (b_st + BLOCK).min(r_hi_e);
+        for i in b_st..b_en {
+            let xi = &x_data[i * p..(i + 1) * p];
+            let wi = &w_data[i * q..(i + 1) * q];
+            let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut ws.nu, &mut ws.pi)?;
+            for c in 0..c_count {
+                let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+                let inv_s = ws.inv_sigmas[c];
+                let z2 = (psi2 - mu) * inv_s;
+                let (lf, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
+                ws.d_mu[c] = lam * inv_s;
+                ws.d_eta[c] = z2 * lam;
+                let nu_c = if c + 1 < c_count { ws.nu[c] } else { 0.0 };
+                ws.log_joint[c] = (nu_c - lse_nu) + lf;
+            }
+            let ell_i = softmax_and_lse_small(&ws.log_joint[..c_count], &mut ws.gamma[..c_count])?;
+            if !ell_i.is_finite() {
+                return Err(QalyError::NonFiniteValue {
+                    context: "eval_ll_grad_partitioned_chunk_ws(hi)",
+                });
+            }
+            ll_sum.add(ell_i);
+            accum_ll_grad_row(
+                xi,
+                wi,
+                p,
+                q,
+                c_count,
+                eta_off,
+                delta_off,
+                &ws.gamma,
+                &ws.pi,
+                &ws.d_mu,
+                &ws.d_eta,
+                &mut ws.grad_block,
+            );
+        }
+        flush_grad_block(ws, k);
+        b_st = b_en;
+    }
+
+    for j in 0..k {
+        ws.grad_local[j] += ws.grad_comp[j];
+    }
+    Ok(ll_sum.total())
+}
+
 /// Evaluates log-likelihood and analytical gradient over `[start..end)` into `ws.grad_local`
-/// with zero heap allocations, fused normal-tail/IMR calls, and block-Neumaier vectorized
-/// gradient accumulation.
+/// with zero heap allocations, fused softmax, fused normal-tail/IMR calls, and block-Neumaier
+/// vectorized gradient accumulation.
 #[allow(clippy::too_many_arguments)]
 fn eval_ll_grad_chunk_ws(
     start: usize,
@@ -453,6 +844,7 @@ fn eval_ll_grad_chunk_ws(
     let delta_off = eta_off + c_count;
     let psi1 = config.lower_limit.unwrap_or(f64::NEG_INFINITY);
     let psi2 = config.upper_gap_limit;
+    let delta_slice = &theta[delta_off..];
 
     for c in 0..c_count {
         let eta = theta[eta_off + c];
@@ -461,118 +853,81 @@ fn eval_ll_grad_chunk_ws(
                 context: "eval_ll_grad_chunk(log_sigma)",
             });
         }
-        let s = eta.exp();
-        ws.sigmas[c] = s;
-        ws.inv_sigmas[c] = 1.0 / s;
+        ws.inv_sigmas[c] = (-eta).exp();
+        ws.neg_eta_const[c] = -eta - HALF_LN_2PI;
     }
 
     let mut ll_sum = NeumaierSum::new();
     ws.grad_local[..k].fill(0.0);
     ws.grad_comp[..k].fill(0.0);
     ws.grad_block[..k].fill(0.0);
-    let mut block_count = 0_usize;
+    let mut b_st = start;
+    while b_st < end {
+        let b_en = (b_st + 256).min(end);
+        for i in b_st..b_en {
+            let xi = &x_data[i * p..(i + 1) * p];
+            let wi = &w_data[i * q..(i + 1) * q];
+            let yi = y[i];
+            let regime = regimes[i];
 
-    for i in start..end {
-        let xi = &x_data[i * p..(i + 1) * p];
-        let wi = &w_data[i * q..(i + 1) * q];
-        let yi = y[i];
-        let regime = regimes[i];
+            let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut ws.nu, &mut ws.pi)?;
 
-        if c_count == 1 {
-            ws.log_pi[0] = 0.0;
-            ws.pi[0] = 1.0;
-        } else {
-            for m in 0..(c_count - 1) {
-                ws.nu[m] = dot_unrolled4(wi, &theta[delta_off + m * q..delta_off + (m + 1) * q]);
+            for c in 0..c_count {
+                let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+                let inv_s = ws.inv_sigmas[c];
+                let lf = match regime {
+                    ObsRegime::Lower => {
+                        let z1 = (psi1 - mu) * inv_s;
+                        let (lf_val, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
+                        ws.d_mu[c] = -lam * inv_s;
+                        ws.d_eta[c] = -z1 * lam;
+                        lf_val
+                    }
+                    ObsRegime::Interior => {
+                        let z = (yi - mu) * inv_s;
+                        let z2 = z * z;
+                        ws.d_mu[c] = z * inv_s;
+                        ws.d_eta[c] = z2 - 1.0;
+                        ws.neg_eta_const[c] - 0.5 * z2
+                    }
+                    ObsRegime::Upper => {
+                        let z2 = (psi2 - mu) * inv_s;
+                        let (lf_val, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
+                        ws.d_mu[c] = lam * inv_s;
+                        ws.d_eta[c] = z2 * lam;
+                        lf_val
+                    }
+                };
+                let nu_c = if c + 1 < c_count { ws.nu[c] } else { 0.0 };
+                ws.log_joint[c] = (nu_c - lse_nu) + lf;
             }
-            ws.nu[c_count - 1] = 0.0;
-            let lse_nu = log_sum_exp_small(&ws.nu[..c_count])?;
-            if !lse_nu.is_finite() {
+
+            let ell_i = softmax_and_lse_small(&ws.log_joint[..c_count], &mut ws.gamma[..c_count])?;
+            if !ell_i.is_finite() {
                 return Err(QalyError::NonFiniteValue {
-                    context: "eval_ll_grad_chunk(lse_nu)",
+                    context: "eval_ll_grad_chunk(ell_i)",
                 });
             }
-            for c in 0..c_count {
-                let lp = ws.nu[c] - lse_nu;
-                ws.log_pi[c] = lp;
-                ws.pi[c] = lp.exp();
-            }
-        }
-
-        for c in 0..c_count {
-            let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
-            let inv_s = ws.inv_sigmas[c];
-            match regime {
-                ObsRegime::Lower => {
-                    let z1 = (psi1 - mu) * inv_s;
-                    let (lf, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
-                    ws.log_f[c] = lf;
-                    ws.d_mu[c] = -lam * inv_s;
-                    ws.d_eta[c] = -z1 * lam;
-                }
-                ObsRegime::Interior => {
-                    let z = (yi - mu) * inv_s;
-                    ws.log_f[c] = -theta[eta_off + c] - HALF_LN_2PI - 0.5 * z * z;
-                    ws.d_mu[c] = z * inv_s;
-                    ws.d_eta[c] = z * z - 1.0;
-                }
-                ObsRegime::Upper => {
-                    let z2 = (psi2 - mu) * inv_s;
-                    let (lf, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
-                    ws.log_f[c] = lf;
-                    ws.d_mu[c] = lam * inv_s;
-                    ws.d_eta[c] = z2 * lam;
-                }
-            }
-            ws.log_joint[c] = ws.log_pi[c] + ws.log_f[c];
-        }
-
-        let ell_i = log_sum_exp_small(&ws.log_joint[..c_count])?;
-        if !ell_i.is_finite() {
-            return Err(QalyError::NonFiniteValue {
-                context: "eval_ll_grad_chunk(ell_i)",
-            });
-        }
-        ll_sum.add(ell_i);
-
-        for c in 0..c_count {
-            let gamma = (ws.log_joint[c] - ell_i).exp();
-            if gamma > 0.0 {
-                let g_mu = gamma * ws.d_mu[c];
-                let b_off = c * p;
-                axpy_unrolled4(g_mu, xi, &mut ws.grad_block[b_off..b_off + p]);
-                ws.grad_block[eta_off + c] += gamma * ws.d_eta[c];
-            }
-            if c + 1 < c_count {
-                let diff = gamma - ws.pi[c];
-                let d_off = delta_off + c * q;
-                axpy_unrolled4(diff, wi, &mut ws.grad_block[d_off..d_off + q]);
-            }
-        }
-
-        block_count += 1;
-        if block_count == 256 {
-            for j in 0..k {
-                neumaier_add_in_place(
-                    &mut ws.grad_local[j],
-                    &mut ws.grad_comp[j],
-                    ws.grad_block[j],
-                );
-                ws.grad_block[j] = 0.0;
-            }
-            block_count = 0;
-        }
-    }
-
-    if block_count > 0 {
-        for j in 0..k {
-            neumaier_add_in_place(
-                &mut ws.grad_local[j],
-                &mut ws.grad_comp[j],
-                ws.grad_block[j],
+            ll_sum.add(ell_i);
+            accum_ll_grad_row(
+                xi,
+                wi,
+                p,
+                q,
+                c_count,
+                eta_off,
+                delta_off,
+                &ws.gamma,
+                &ws.pi,
+                &ws.d_mu,
+                &ws.d_eta,
+                &mut ws.grad_block,
             );
         }
+        flush_grad_block(ws, k);
+        b_st = b_en;
     }
+
     for j in 0..k {
         ws.grad_local[j] += ws.grad_comp[j];
     }
@@ -588,6 +943,75 @@ fn neumaier_add_in_place(sum: &mut f64, comp: &mut f64, val: f64) {
         *comp += (val - t) + *sum;
     }
     *sum = t;
+}
+
+/// Evaluates ALDVMM log-likelihood and gradient on [`PartitionedData`] reusing `pool`.
+fn eval_ll_grad_partitioned_with_pool(
+    part: &PartitionedData,
+    theta: &[f64],
+    config: &AldvmmConfig,
+    pool: &mut [LlGradWorkspace],
+    grad_out: &mut [f64],
+) -> QalyResult<f64> {
+    let n = part.n;
+    let k = theta.len();
+    let n_workers = pool.len();
+
+    if n < 8_192 || n_workers <= 1 {
+        let ll = eval_ll_grad_partitioned_chunk_ws(0, n, part, theta, config, &mut pool[0])?;
+        grad_out[..k].copy_from_slice(&pool[0].grad_local[..k]);
+        return Ok(ll);
+    }
+
+    let chunk_size = n.div_ceil(n_workers);
+    let active_workers = n.div_ceil(chunk_size);
+    let chunk_lls: Vec<QalyResult<f64>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(active_workers);
+        for (w_idx, ws) in pool[..active_workers].iter_mut().enumerate() {
+            let st = w_idx * chunk_size;
+            let en = (st + chunk_size).min(n);
+            handles.push(
+                s.spawn(move || eval_ll_grad_partitioned_chunk_ws(st, en, part, theta, config, ws)),
+            );
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or(Err(QalyError::ConvergenceFailure {
+                    algorithm: "eval_ll_grad_partitioned_with_pool(thread)",
+                    iterations: 0,
+                    metric: f64::NAN,
+                }))
+            })
+            .collect()
+    });
+
+    let mut ll_acc = NeumaierSum::new();
+    for res in chunk_lls {
+        ll_acc.add(res?);
+    }
+    for (j, g_dst) in grad_out[..k].iter_mut().enumerate() {
+        let mut g_acc = NeumaierSum::new();
+        for ws in &pool[..active_workers] {
+            g_acc.add(ws.grad_local[j]);
+        }
+        *g_dst = g_acc.total();
+    }
+    Ok(ll_acc.total())
+}
+
+fn eval_ll_grad_partitioned_internal(
+    part: &PartitionedData,
+    theta: &[f64],
+    config: &AldvmmConfig,
+    n_threads: usize,
+) -> QalyResult<(f64, Vec<f64>)> {
+    let k = theta.len();
+    let workers = if part.n < 8_192 { 1 } else { n_threads.max(1) };
+    let mut pool = vec![LlGradWorkspace::new(config.n_components, k); workers];
+    let mut grad = vec![0.0_f64; k];
+    let ll = eval_ll_grad_partitioned_with_pool(part, theta, config, &mut pool, &mut grad)?;
+    Ok((ll, grad))
 }
 
 /// Evaluates ALDVMM log-likelihood and gradient into `grad_out` reusing `pool` workspaces.
@@ -937,44 +1361,49 @@ fn build_initial_theta(
 }
 
 /// Reusable per-worker scratch workspace for zero-allocation parallel E-step + sufficient
-/// statistics (`X^T Gamma_c X`, `X^T Gamma_c y_tilde_c`, `N_eff`, `RSS`) accumulation.
+/// statistics (`X^T Gamma_c X`, `X^T Gamma_c y_tilde_c`, `N_eff`, `sum g (y_tilde^2 + v_tilde)`)
+/// accumulation.
 #[derive(Clone)]
 struct EmWorkerWorkspace {
     nu: Vec<f64>,
-    log_pi: Vec<f64>,
+    pi: Vec<f64>,
     log_joint: Vec<f64>,
+    gamma: Vec<f64>,
+    y_tilde: Vec<f64>,
     n_eff: Vec<f64>,
     xtx_all: Vec<f64>,
     xty_all: Vec<f64>,
-    rss: Vec<f64>,
+    yy_v: Vec<f64>,
+    yy_v_comp: Vec<f64>,
+    neg_eta_const: Vec<f64>,
 }
 
 impl EmWorkerWorkspace {
     fn new(c_count: usize, p: usize) -> Self {
         Self {
             nu: vec![0.0_f64; c_count],
-            log_pi: vec![0.0_f64; c_count],
+            pi: vec![0.0_f64; c_count],
             log_joint: vec![0.0_f64; c_count],
+            gamma: vec![0.0_f64; c_count],
+            y_tilde: vec![0.0_f64; c_count],
             n_eff: vec![0.0_f64; c_count],
             xtx_all: vec![0.0_f64; c_count * p * p],
             xty_all: vec![0.0_f64; c_count * p],
-            rss: vec![0.0_f64; c_count],
+            yy_v: vec![0.0_f64; c_count],
+            yy_v_comp: vec![0.0_f64; c_count],
+            neg_eta_const: vec![0.0_f64; c_count],
         }
     }
 }
 
-/// Executes one fused E-step + weighted-OLS sufficient-statistics chunk over `[start..end)`
-/// writing row-major responsibilities/moments into worker-owned slices (zero heap allocations).
+/// Executes one fused branchless E-step + weighted normal-equation sufficient-statistics chunk
+/// over [`PartitionedData`] `[start..end)` (zero heap allocations, no `y_tilde_rm`/`v_tilde_rm`
+/// materialization, fused softmax, compensated `yy_v` for `O(p^2)` M-step variance updates).
 #[allow(clippy::too_many_arguments)]
-fn em_estep_chunk_ws(
+fn em_estep_partitioned_chunk_ws(
     start: usize,
     end: usize,
-    y: &[f64],
-    regimes: &[ObsRegime],
-    x_data: &[f64],
-    w_data: &[f64],
-    p: usize,
-    q: usize,
+    part: &PartitionedData,
     c_count: usize,
     theta: &[f64],
     sigmas: &[f64],
@@ -982,169 +1411,285 @@ fn em_estep_chunk_ws(
     psi1: f64,
     psi2: f64,
     gammas_rm: &mut [f64],
-    y_tilde_rm: &mut [f64],
-    v_tilde_rm: &mut [f64],
     ws: &mut EmWorkerWorkspace,
 ) -> QalyResult<f64> {
+    let p = part.p;
+    let q = part.q;
     let eta_off = c_count * p;
     let delta_off = eta_off + c_count;
+    let delta_slice = &theta[delta_off..];
     let pp = p * p;
+
+    for c in 0..c_count {
+        ws.neg_eta_const[c] = -theta[eta_off + c] - HALF_LN_2PI;
+    }
 
     ws.n_eff.fill(0.0);
     ws.xtx_all.fill(0.0);
     ws.xty_all.fill(0.0);
+    ws.yy_v.fill(0.0);
+    ws.yy_v_comp.fill(0.0);
     let mut ll_sum = NeumaierSum::new();
 
-    for i in start..end {
+    let lo_end = part.lo_end();
+    let in_end = part.in_end();
+    let y_data = &part.y;
+    let x_data = &part.x_data;
+    let w_data = &part.w_data;
+
+    // 1. Lower-censored regime [max(start, 0)..min(end, lo_end))
+    let r_lo_s = start.min(lo_end);
+    let r_lo_e = end.min(lo_end);
+    for i in r_lo_s..r_lo_e {
         let local = i - start;
         let row_off = local * c_count;
         let xi = &x_data[i * p..(i + 1) * p];
         let wi = &w_data[i * q..(i + 1) * q];
-        let yi = y[i];
-        let regime = regimes[i];
-
-        if c_count == 1 {
-            ws.log_pi[0] = 0.0;
+        let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut ws.nu, &mut ws.pi)?;
+        let mut v_buf = [0.0_f64; 8];
+        let mut v_vec = Vec::new();
+        let v_slice: &mut [f64] = if c_count <= 8 {
+            &mut v_buf[..c_count]
         } else {
-            for m in 0..(c_count - 1) {
-                ws.nu[m] = dot_unrolled4(wi, &theta[delta_off + m * q..delta_off + (m + 1) * q]);
-            }
-            ws.nu[c_count - 1] = 0.0;
-            let lse_nu = log_sum_exp_small(&ws.nu)?;
-            if !lse_nu.is_finite() {
-                return Err(QalyError::NonFiniteValue {
-                    context: "em_estep_chunk_ws(lse_nu)",
-                });
-            }
-            for c in 0..c_count {
-                ws.log_pi[c] = ws.nu[c] - lse_nu;
-            }
-        }
+            v_vec.resize(c_count, 0.0);
+            &mut v_vec
+        };
 
         for c in 0..c_count {
             let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
             let s = sigmas[c];
             let inv_s = inv_sigmas[c];
-            let idx = row_off + c;
-            let lf = match regime {
-                ObsRegime::Lower => {
-                    let z1 = (psi1 - mu) * inv_s;
-                    let (lf_val, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
-                    y_tilde_rm[idx] = mu - s * lam;
-                    let v_factor = if z1 < -20.0 {
-                        let inv_z2 = 1.0 / (z1 * z1);
-                        (inv_z2 * (1.0 - 6.0 * inv_z2)).max(0.0)
-                    } else {
-                        (1.0 - lam * (z1 + lam)).max(0.0)
-                    };
-                    v_tilde_rm[idx] = s * s * v_factor;
-                    lf_val
-                }
-                ObsRegime::Interior => {
-                    let z = (yi - mu) * inv_s;
-                    y_tilde_rm[idx] = yi;
-                    v_tilde_rm[idx] = 0.0;
-                    -theta[eta_off + c] - HALF_LN_2PI - 0.5 * z * z
-                }
-                ObsRegime::Upper => {
-                    let z2 = (psi2 - mu) * inv_s;
-                    let (lf_val, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
-                    y_tilde_rm[idx] = mu + s * lam;
-                    let v_factor = if z2 > 20.0 {
-                        let inv_z2 = 1.0 / (z2 * z2);
-                        (inv_z2 * (1.0 - 6.0 * inv_z2)).max(0.0)
-                    } else {
-                        (1.0 + lam * (z2 - lam)).max(0.0)
-                    };
-                    v_tilde_rm[idx] = s * s * v_factor;
-                    lf_val
-                }
+            let z1 = (psi1 - mu) * inv_s;
+            let (lf_val, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
+            ws.y_tilde[c] = mu - s * lam;
+            let v_factor = if z1 < -20.0 {
+                let inv_z2 = 1.0 / (z1 * z1);
+                (inv_z2 * (1.0 - 6.0 * inv_z2)).max(0.0)
+            } else {
+                (1.0 - lam * (z1 + lam)).max(0.0)
             };
-            ws.log_joint[c] = ws.log_pi[c] + lf;
+            v_slice[c] = s * s * v_factor;
+            let nu_c = if c + 1 < c_count { ws.nu[c] } else { 0.0 };
+            ws.log_joint[c] = (nu_c - lse_nu) + lf_val;
         }
-
-        let ell_i = log_sum_exp_small(&ws.log_joint)?;
+        let ell_i = softmax_and_lse_small(&ws.log_joint[..c_count], &mut ws.gamma[..c_count])?;
         ll_sum.add(ell_i);
 
-        // Immediately accumulate weighted normal equations while xi is hot in L1 cache.
         for c in 0..c_count {
-            let g = (ws.log_joint[c] - ell_i).exp();
-            let idx = row_off + c;
-            gammas_rm[idx] = g;
+            let g = ws.gamma[c];
+            gammas_rm[row_off + c] = g;
             ws.n_eff[c] += g;
             if g > 0.0 {
-                let yt = y_tilde_rm[idx];
-                let gy = g * yt;
-                let xty_c = &mut ws.xty_all[c * p..(c + 1) * p];
-                let xtx_c = &mut ws.xtx_all[c * pp..(c + 1) * pp];
-                axpy_unrolled4(gy, xi, xty_c);
-                for r in 0..p {
-                    let gxr = g * xi[r];
-                    axpy_unrolled4(gxr, &xi[r..p], &mut xtx_c[r * p + r..r * p + p]);
-                }
+                let yt = ws.y_tilde[c];
+                neumaier_add_in_place(
+                    &mut ws.yy_v[c],
+                    &mut ws.yy_v_comp[c],
+                    g * (yt * yt + v_slice[c]),
+                );
+                accum_weighted_normal_eq(
+                    g,
+                    yt,
+                    xi,
+                    &mut ws.xty_all[c * p..(c + 1) * p],
+                    &mut ws.xtx_all[c * pp..(c + 1) * pp],
+                );
             }
         }
     }
 
-    Ok(ll_sum.total())
-}
-
-/// Computes complete-data residual sums of squares over `[start..end)` for all components in one pass.
-#[allow(clippy::too_many_arguments)]
-fn em_rss_chunk_ws(
-    start: usize,
-    end: usize,
-    x_data: &[f64],
-    p: usize,
-    c_count: usize,
-    theta: &[f64],
-    updated_mask: &[bool],
-    gammas_rm: &[f64],
-    y_tilde_rm: &[f64],
-    v_tilde_rm: &[f64],
-    rss_out: &mut [f64],
-) {
-    rss_out.fill(0.0);
-    for i in start..end {
+    // 2. Interior uncensored regime (zero special-function calls, y_tilde == yi, v_tilde == 0)
+    let r_in_s = start.max(lo_end).min(in_end);
+    let r_in_e = end.max(lo_end).min(in_end);
+    for i in r_in_s..r_in_e {
         let local = i - start;
         let row_off = local * c_count;
         let xi = &x_data[i * p..(i + 1) * p];
+        let wi = &w_data[i * q..(i + 1) * q];
+        let yi = y_data[i];
+        let yi_sq = yi * yi;
+        let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut ws.nu, &mut ws.pi)?;
+
         for c in 0..c_count {
-            if !updated_mask[c] {
-                continue;
+            let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+            let z = (yi - mu) * inv_sigmas[c];
+            let lf_val = ws.neg_eta_const[c] - 0.5 * z * z;
+            let nu_c = if c + 1 < c_count { ws.nu[c] } else { 0.0 };
+            ws.log_joint[c] = (nu_c - lse_nu) + lf_val;
+        }
+        let ell_i = softmax_and_lse_small(&ws.log_joint[..c_count], &mut ws.gamma[..c_count])?;
+        ll_sum.add(ell_i);
+
+        for c in 0..c_count {
+            let g = ws.gamma[c];
+            gammas_rm[row_off + c] = g;
+            ws.n_eff[c] += g;
+            if g > 0.0 {
+                neumaier_add_in_place(&mut ws.yy_v[c], &mut ws.yy_v_comp[c], g * yi_sq);
+                accum_weighted_normal_eq(
+                    g,
+                    yi,
+                    xi,
+                    &mut ws.xty_all[c * p..(c + 1) * p],
+                    &mut ws.xtx_all[c * pp..(c + 1) * pp],
+                );
             }
-            let idx = row_off + c;
-            let g = gammas_rm[idx];
-            if g <= 0.0 {
-                continue;
-            }
-            let mu_new = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
-            let diff = y_tilde_rm[idx] - mu_new;
-            rss_out[c] += g * (diff * diff + v_tilde_rm[idx]);
         }
     }
+
+    // 3. Upper-censored / full-health gap regime
+    let r_hi_s = start.max(in_end);
+    let r_hi_e = end.max(in_end);
+    for i in r_hi_s..r_hi_e {
+        let local = i - start;
+        let row_off = local * c_count;
+        let xi = &x_data[i * p..(i + 1) * p];
+        let wi = &w_data[i * q..(i + 1) * q];
+        let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut ws.nu, &mut ws.pi)?;
+        let mut v_buf = [0.0_f64; 8];
+        let mut v_vec = Vec::new();
+        let v_slice: &mut [f64] = if c_count <= 8 {
+            &mut v_buf[..c_count]
+        } else {
+            v_vec.resize(c_count, 0.0);
+            &mut v_vec
+        };
+
+        for c in 0..c_count {
+            let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+            let s = sigmas[c];
+            let inv_s = inv_sigmas[c];
+            let z2 = (psi2 - mu) * inv_s;
+            let (lf_val, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
+            ws.y_tilde[c] = mu + s * lam;
+            let v_factor = if z2 > 20.0 {
+                let inv_z2 = 1.0 / (z2 * z2);
+                (inv_z2 * (1.0 - 6.0 * inv_z2)).max(0.0)
+            } else {
+                (1.0 + lam * (z2 - lam)).max(0.0)
+            };
+            v_slice[c] = s * s * v_factor;
+            let nu_c = if c + 1 < c_count { ws.nu[c] } else { 0.0 };
+            ws.log_joint[c] = (nu_c - lse_nu) + lf_val;
+        }
+        let ell_i = softmax_and_lse_small(&ws.log_joint[..c_count], &mut ws.gamma[..c_count])?;
+        ll_sum.add(ell_i);
+
+        for c in 0..c_count {
+            let g = ws.gamma[c];
+            gammas_rm[row_off + c] = g;
+            ws.n_eff[c] += g;
+            if g > 0.0 {
+                let yt = ws.y_tilde[c];
+                neumaier_add_in_place(
+                    &mut ws.yy_v[c],
+                    &mut ws.yy_v_comp[c],
+                    g * (yt * yt + v_slice[c]),
+                );
+                accum_weighted_normal_eq(
+                    g,
+                    yt,
+                    xi,
+                    &mut ws.xty_all[c * p..(c + 1) * p],
+                    &mut ws.xtx_all[c * pp..(c + 1) * pp],
+                );
+            }
+        }
+    }
+
+    for c in 0..c_count {
+        ws.yy_v[c] += ws.yy_v_comp[c];
+    }
+    Ok(ll_sum.total())
 }
 
-/// Runs Stage A: Censored/Gap EM warm-start with fused E/M sufficient statistics, contiguous
-/// flat workspaces, multi-core `std::thread::scope` parallelism, and zero allocations per iteration.
+/// Rare exact fallback computing complete-data residual sum of squares for one component when
+/// the `O(p^2)` quadratic-form variance identity detects potential catastrophic cancellation.
+#[allow(clippy::too_many_arguments)]
+fn em_rss_fallback_component(
+    part: &PartitionedData,
+    c: usize,
+    c_count: usize,
+    beta_old: &[f64],
+    beta_new: &[f64],
+    sigma: f64,
+    inv_sigma: f64,
+    psi1: f64,
+    psi2: f64,
+    gammas_rm: &[f64],
+) -> QalyResult<f64> {
+    let p = part.p;
+    let lo_end = part.lo_end();
+    let in_end = part.in_end();
+    let mut rss = NeumaierSum::new();
+
+    for i in 0..lo_end {
+        let g = gammas_rm[i * c_count + c];
+        if g <= 0.0 {
+            continue;
+        }
+        let xi = &part.x_data[i * p..(i + 1) * p];
+        let mu_old = dot_unrolled4(xi, beta_old);
+        let z1 = (psi1 - mu_old) * inv_sigma;
+        let (_, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
+        let yt = mu_old - sigma * lam;
+        let v_factor = if z1 < -20.0 {
+            let inv_z2 = 1.0 / (z1 * z1);
+            (inv_z2 * (1.0 - 6.0 * inv_z2)).max(0.0)
+        } else {
+            (1.0 - lam * (z1 + lam)).max(0.0)
+        };
+        let diff = yt - dot_unrolled4(xi, beta_new);
+        rss.add(g * (diff * diff + sigma * sigma * v_factor));
+    }
+    for i in lo_end..in_end {
+        let g = gammas_rm[i * c_count + c];
+        if g <= 0.0 {
+            continue;
+        }
+        let xi = &part.x_data[i * p..(i + 1) * p];
+        let diff = part.y[i] - dot_unrolled4(xi, beta_new);
+        rss.add(g * diff * diff);
+    }
+    for i in in_end..part.n {
+        let g = gammas_rm[i * c_count + c];
+        if g <= 0.0 {
+            continue;
+        }
+        let xi = &part.x_data[i * p..(i + 1) * p];
+        let mu_old = dot_unrolled4(xi, beta_old);
+        let z2 = (psi2 - mu_old) * inv_sigma;
+        let (_, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
+        let yt = mu_old + sigma * lam;
+        let v_factor = if z2 > 20.0 {
+            let inv_z2 = 1.0 / (z2 * z2);
+            (inv_z2 * (1.0 - 6.0 * inv_z2)).max(0.0)
+        } else {
+            (1.0 + lam * (z2 - lam)).max(0.0)
+        };
+        let diff = yt - dot_unrolled4(xi, beta_new);
+        rss.add(g * (diff * diff + sigma * sigma * v_factor));
+    }
+    Ok(rss.total())
+}
+
+/// Runs Stage A: Censored/Gap EM warm-start with branchless regime partitioning, fused E/M
+/// sufficient statistics, `O(p^2)` variance updates (eliminating the second pass over `N` and
+/// `y_tilde_rm`/`v_tilde_rm` allocations), fused IRLS objective, and zero allocations per iter.
 fn run_em_warm_start(
-    y: &[f64],
-    regimes: &[ObsRegime],
-    x: &Matrix,
-    w: &Matrix,
+    part: &PartitionedData,
     theta_init: Vec<f64>,
     config: &AldvmmConfig,
     inner_threads: usize,
 ) -> QalyResult<(Vec<f64>, f64, usize)> {
-    let n = y.len();
-    let p = x.cols();
-    let q = w.cols();
+    let n = part.n;
+    let p = part.p;
+    let q = part.q;
     let c_count = config.n_components;
     let pp = p * p;
     let mut theta = theta_init;
 
     if config.em_max_iter == 0 {
-        let (ll, _) = eval_ll_grad_internal(y, regimes, x, w, &theta, config, inner_threads)?;
+        let (ll, _) = eval_ll_grad_partitioned_internal(part, &theta, config, inner_threads)?;
         return Ok((theta, ll, 0));
     }
 
@@ -1154,27 +1699,23 @@ fn run_em_warm_start(
     let psi2 = config.upper_gap_limit;
     let log_smin = config.sigma_bounds.0.ln();
     let log_smax = config.sigma_bounds.1.ln();
-    let x_data = x.as_slice();
-    let w_data = w.as_slice();
 
     let n_workers = if n < 8_192 { 1 } else { inner_threads.max(1) };
 
-    // Contiguous row-major buffers [i * C + c] allow zero-copy disjoint thread slicing.
+    // Only materialize posterior weights when C > 1 (for IRLS) or rare variance fallback.
     let mut gammas_rm = vec![0.0_f64; n * c_count];
-    let mut y_tilde_rm = vec![0.0_f64; n * c_count];
-    let mut v_tilde_rm = vec![0.0_f64; n * c_count];
-
     let mut worker_pool = vec![EmWorkerWorkspace::new(c_count, p); n_workers];
     let mut n_eff = vec![0.0_f64; c_count];
     let mut xtx_total = vec![0.0_f64; c_count * pp];
     let mut xty_total = vec![0.0_f64; c_count * p];
-    let mut rss_total = vec![0.0_f64; c_count];
-    let mut updated_mask = vec![false; c_count];
+    let mut yy_v_total = vec![0.0_f64; c_count];
     let mut sigmas = vec![0.0_f64; c_count];
     let mut inv_sigmas = vec![0.0_f64; c_count];
 
     // Weighted OLS solver scratch buffers (reused across all components and EM iterations).
+    let mut beta_old = vec![0.0_f64; p];
     let mut beta_new = vec![0.0_f64; p];
+    let mut xtx_b = vec![0.0_f64; p];
     let mut ols_chol = vec![0.0_f64; pp];
     let mut ols_lu = vec![0.0_f64; pp];
     let mut ols_perm = vec![0_usize; p];
@@ -1197,17 +1738,12 @@ fn run_em_warm_start(
             inv_sigmas[c] = 1.0 / sigmas[c];
         }
 
-        // Fused E-step + weighted normal-equation sufficient statistics.
+        // Fused branchless E-step + weighted normal-equation sufficient statistics + yy_v.
         let curr_ll = if n_workers <= 1 {
-            let ll = em_estep_chunk_ws(
+            let ll = em_estep_partitioned_chunk_ws(
                 0,
                 n,
-                y,
-                regimes,
-                x_data,
-                w_data,
-                p,
-                q,
+                part,
                 c_count,
                 &theta,
                 &sigmas,
@@ -1215,13 +1751,12 @@ fn run_em_warm_start(
                 psi1,
                 psi2,
                 &mut gammas_rm,
-                &mut y_tilde_rm,
-                &mut v_tilde_rm,
                 &mut worker_pool[0],
             )?;
             n_eff.copy_from_slice(&worker_pool[0].n_eff);
             xtx_total.copy_from_slice(&worker_pool[0].xtx_all);
             xty_total.copy_from_slice(&worker_pool[0].xty_all);
+            yy_v_total.copy_from_slice(&worker_pool[0].yy_v);
             ll
         } else {
             let chunk_rows = n.div_ceil(n_workers);
@@ -1232,25 +1767,18 @@ fn run_em_warm_start(
             let inv_sigmas_ref = inv_sigmas.as_slice();
             let chunk_lls: Vec<QalyResult<f64>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(active_workers);
-                for (w_idx, (((ws, g_ch), yt_ch), vt_ch)) in worker_pool[..active_workers]
+                for (w_idx, (ws, g_ch)) in worker_pool[..active_workers]
                     .iter_mut()
                     .zip(gammas_rm.chunks_mut(chunk_elems))
-                    .zip(y_tilde_rm.chunks_mut(chunk_elems))
-                    .zip(v_tilde_rm.chunks_mut(chunk_elems))
                     .enumerate()
                 {
                     let st = w_idx * chunk_rows;
                     let en = (st + chunk_rows).min(n);
                     handles.push(s.spawn(move || {
-                        em_estep_chunk_ws(
+                        em_estep_partitioned_chunk_ws(
                             st,
                             en,
-                            y,
-                            regimes,
-                            x_data,
-                            w_data,
-                            p,
-                            q,
+                            part,
                             c_count,
                             theta_ref,
                             sigmas_ref,
@@ -1258,8 +1786,6 @@ fn run_em_warm_start(
                             psi1,
                             psi2,
                             g_ch,
-                            yt_ch,
-                            vt_ch,
                             ws,
                         )
                     }));
@@ -1283,9 +1809,11 @@ fn run_em_warm_start(
             n_eff.fill(0.0);
             xtx_total.fill(0.0);
             xty_total.fill(0.0);
+            yy_v_total.fill(0.0);
             for ws in &worker_pool[..active_workers] {
                 for c in 0..c_count {
                     n_eff[c] += ws.n_eff[c];
+                    yy_v_total[c] += ws.yy_v[c];
                 }
                 axpy_unrolled4(1.0, &ws.xtx_all, &mut xtx_total);
                 axpy_unrolled4(1.0, &ws.xty_all, &mut xty_total);
@@ -1302,9 +1830,8 @@ fn run_em_warm_start(
         }
         prev_ll = curr_ll;
 
-        // M-step: solve C small p x p component systems from fused normal equations.
-        updated_mask.fill(false);
-        let mut any_updated = false;
+        // M-step: solve C small p x p component systems and compute variance via O(p^2) quadratic
+        // form (falling back to exact row-wise RSS only under rare cancellation).
         for c in 0..c_count {
             if n_eff[c] < (p as f64 + 1.0).max(1e-6 * (n as f64)) {
                 continue;
@@ -1322,84 +1849,45 @@ fn run_em_warm_start(
                     solve_lu_flat(p, xtx_c, xty_c, &mut ols_lu, &mut ols_perm, &mut beta_new)
                 });
             if solved.is_ok() {
+                beta_old.copy_from_slice(&theta[c * p..(c + 1) * p]);
+                // Exact un-ridged quadratic form: b^T (X^T G_c X) b = b^T xtx_ridged b - ridge * ||b||^2.
+                for r in 0..p {
+                    xtx_b[r] = dot_unrolled4(&xtx_c[r * p..(r + 1) * p], &beta_new);
+                }
+                let b_xtx_b = dot_unrolled4(&beta_new, &xtx_b)
+                    - config.em_ridge * dot_unrolled4(&beta_new, &beta_new);
+                let b_xty = dot_unrolled4(&beta_new, xty_c);
+                let yy_c = yy_v_total[c];
+                let rss_fast = yy_c - 2.0 * b_xty + b_xtx_b;
+                let rss_c = if rss_fast.is_finite() && yy_c > 0.0 && rss_fast >= 1e-4 * yy_c {
+                    rss_fast
+                } else {
+                    em_rss_fallback_component(
+                        part,
+                        c,
+                        c_count,
+                        &beta_old,
+                        &beta_new,
+                        sigmas[c],
+                        inv_sigmas[c],
+                        psi1,
+                        psi2,
+                        &gammas_rm,
+                    )?
+                };
                 theta[c * p..(c + 1) * p].copy_from_slice(&beta_new);
-                updated_mask[c] = true;
-                any_updated = true;
-            }
-        }
-
-        // M-step: update component variances across all updated components in one parallel pass.
-        if any_updated {
-            rss_total.fill(0.0);
-            if n_workers <= 1 {
-                em_rss_chunk_ws(
-                    0,
-                    n,
-                    x_data,
-                    p,
-                    c_count,
-                    &theta,
-                    &updated_mask,
-                    &gammas_rm,
-                    &y_tilde_rm,
-                    &v_tilde_rm,
-                    &mut rss_total,
-                );
-            } else {
-                let chunk_rows = n.div_ceil(n_workers);
-                let active_workers = n.div_ceil(chunk_rows);
-                let chunk_elems = chunk_rows * c_count;
-                let theta_ref = theta.as_slice();
-                let mask_ref = updated_mask.as_slice();
-                std::thread::scope(|s| {
-                    for (w_idx, (((ws, g_ch), yt_ch), vt_ch)) in worker_pool[..active_workers]
-                        .iter_mut()
-                        .zip(gammas_rm.chunks(chunk_elems))
-                        .zip(y_tilde_rm.chunks(chunk_elems))
-                        .zip(v_tilde_rm.chunks(chunk_elems))
-                        .enumerate()
-                    {
-                        let st = w_idx * chunk_rows;
-                        let en = (st + chunk_rows).min(n);
-                        s.spawn(move || {
-                            em_rss_chunk_ws(
-                                st,
-                                en,
-                                x_data,
-                                p,
-                                c_count,
-                                theta_ref,
-                                mask_ref,
-                                g_ch,
-                                yt_ch,
-                                vt_ch,
-                                &mut ws.rss,
-                            );
-                        });
-                    }
-                });
-                for ws in &worker_pool[..active_workers] {
-                    for c in 0..c_count {
-                        rss_total[c] += ws.rss[c];
-                    }
-                }
-            }
-
-            for c in 0..c_count {
-                if updated_mask[c] {
-                    let var_new = (rss_total[c] / n_eff[c]).max(0.0);
-                    let sig_new = var_new
-                        .sqrt()
-                        .clamp(config.sigma_bounds.0, config.sigma_bounds.1);
-                    theta[eta_off + c] = sig_new.ln();
-                }
+                let var_new = (rss_c / n_eff[c]).max(0.0);
+                let sig_new = var_new
+                    .sqrt()
+                    .clamp(config.sigma_bounds.0, config.sigma_bounds.1);
+                theta[eta_off + c] = sig_new.ln();
             }
         }
 
         // M-step: multinomial logit IRLS for mixing coefficients delta (if C > 1)
         if c_count > 1 {
             update_multinomial_logit_irls_ws(
-                w_data,
+                &part.w_data,
                 n,
                 q,
                 c_count,
@@ -1555,34 +2043,37 @@ fn irls_grad_hess_chunk(
     gammas: &[f64],
     delta: &[f64],
     wb: &mut IrlsWorkerBuf,
-) -> QalyResult<()> {
+) -> QalyResult<f64> {
     let d_len = (c_count - 1) * q;
     wb.grad.fill(0.0);
     wb.hess.fill(0.0);
+    let mut q_acc = NeumaierSum::new();
     for i in start..end {
         let wi = &w_data[i * q..(i + 1) * q];
         for m in 0..(c_count - 1) {
             wb.nu[m] = dot_unrolled4(wi, &delta[m * q..(m + 1) * q]);
         }
         wb.nu[c_count - 1] = 0.0;
-        let lse = log_sum_exp_small(&wb.nu[..c_count])?;
+        let lse = softmax_and_lse_small(&wb.nu[..c_count], &mut wb.pi[..c_count])?;
         if !lse.is_finite() {
             return Err(QalyError::NonFiniteValue {
                 context: "irls_grad_hess_chunk(lse)",
             });
         }
+        let g_row = &gammas[i * c_count..(i + 1) * c_count];
         for c in 0..c_count {
-            wb.pi[c] = (wb.nu[c] - lse).exp();
+            q_acc.add(g_row[c] * (wb.nu[c] - lse));
         }
         for m in 0..(c_count - 1) {
-            let g_im = gammas[i * c_count + m] - wb.pi[m];
+            let pm = wb.pi[m];
+            let g_im = g_row[m] - pm;
             let m_off = m * q;
             axpy_unrolled4(g_im, wi, &mut wb.grad[m_off..m_off + q]);
             for r in m..(c_count - 1) {
                 let h_mr = if m == r {
-                    wb.pi[m] * (1.0 - wb.pi[m])
+                    pm * (1.0 - pm)
                 } else {
-                    -wb.pi[m] * wb.pi[r]
+                    -pm * wb.pi[r]
                 };
                 let r_off = r * q;
                 for a in 0..q {
@@ -1593,7 +2084,7 @@ fn irls_grad_hess_chunk(
             }
         }
     }
-    Ok(())
+    Ok(q_acc.total())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1609,27 +2100,20 @@ fn update_multinomial_logit_irls_ws(
     ws: &mut IrlsWorkspace,
 ) -> QalyResult<()> {
     let d_len = (c_count - 1) * q;
-    let mut q_curr = eval_multinomial_q_ws(
-        w_data,
-        n,
-        q,
-        c_count,
-        gammas,
-        delta,
-        n_workers,
-        &mut ws.workers,
-    )?;
+    let mut q_curr_known: Option<f64> = None;
 
     for _step in 0..3 {
-        if n < 8_192 || n_workers <= 1 {
-            irls_grad_hess_chunk(0, n, w_data, q, c_count, gammas, delta, &mut ws.workers[0])?;
+        let q_curr = if n < 8_192 || n_workers <= 1 {
+            let qv =
+                irls_grad_hess_chunk(0, n, w_data, q, c_count, gammas, delta, &mut ws.workers[0])?;
             ws.grad.copy_from_slice(&ws.workers[0].grad);
             ws.hess.copy_from_slice(&ws.workers[0].hess);
+            qv
         } else {
             let chunk_rows = n.div_ceil(n_workers);
             let active = n.div_ceil(chunk_rows);
             let delta_ref: &[f64] = delta;
-            let res_vec: Vec<QalyResult<()>> = std::thread::scope(|s| {
+            let res_vec: Vec<QalyResult<f64>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(active);
                 for (w_idx, wb) in ws.workers[..active].iter_mut().enumerate() {
                     let st = w_idx * chunk_rows;
@@ -1649,8 +2133,9 @@ fn update_multinomial_logit_irls_ws(
                     })
                     .collect()
             });
+            let mut q_acc = NeumaierSum::new();
             for r in res_vec {
-                r?;
+                q_acc.add(r?);
             }
             ws.grad.fill(0.0);
             ws.hess.fill(0.0);
@@ -1658,7 +2143,9 @@ fn update_multinomial_logit_irls_ws(
                 axpy_unrolled4(1.0, &wb.grad, &mut ws.grad);
                 axpy_unrolled4(1.0, &wb.hess, &mut ws.hess);
             }
-        }
+            q_acc.total()
+        };
+        let q_base = q_curr_known.unwrap_or(q_curr);
 
         // Fill lower triangle symmetrically and add small ridge for positive-definiteness.
         for m in 0..(c_count - 1) {
@@ -1718,9 +2205,9 @@ fn update_multinomial_logit_irls_ws(
                 n_workers,
                 &mut ws.workers,
             ) {
-                if q_new >= q_curr - 1e-12 {
+                if q_new >= q_base - 1e-12 {
                     delta.copy_from_slice(&ws.candidate);
-                    q_curr = q_new;
+                    q_curr_known = Some(q_new);
                     accepted = true;
                     break;
                 }
@@ -1752,14 +2239,11 @@ fn within_sigma_bounds(
     true
 }
 
-/// Evaluates negative log-likelihood and its gradient (`f = -ll`, `g = -nabla ll`) into
-/// `grad_out` reusing `pool` workspaces (zero heap allocations).
+/// Evaluates negative log-likelihood and its gradient (`f = -ll`, `g = -nabla ll`) on
+/// [`PartitionedData`] into `grad_out` reusing `pool` workspaces (zero heap allocations).
 #[allow(clippy::too_many_arguments)]
 fn eval_nll_ws(
-    y: &[f64],
-    regimes: &[ObsRegime],
-    x: &Matrix,
-    w: &Matrix,
+    part: &PartitionedData,
     theta: &[f64],
     config: &AldvmmConfig,
     eta_off: usize,
@@ -1771,7 +2255,7 @@ fn eval_nll_ws(
     if !within_sigma_bounds(theta, eta_off, config.n_components, log_smin, log_smax) {
         return None;
     }
-    let ll = eval_ll_grad_with_pool(y, regimes, x, w, theta, config, pool, grad_out).ok()?;
+    let ll = eval_ll_grad_partitioned_with_pool(part, theta, config, pool, grad_out).ok()?;
     if !ll.is_finite() || grad_out.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -2021,20 +2505,17 @@ struct PolishOutcome {
 
 /// Stage B: BFGS quasi-Newton polish with zero-allocation workspace reuse across iterations.
 fn run_bfgs_polish(
-    y: &[f64],
-    regimes: &[ObsRegime],
-    x: &Matrix,
-    w: &Matrix,
+    part: &PartitionedData,
     theta_init: Vec<f64>,
     config: &AldvmmConfig,
     inner_threads: usize,
 ) -> QalyResult<PolishOutcome> {
     let k = theta_init.len();
-    let eta_off = config.n_components * x.cols();
+    let eta_off = config.n_components * part.p;
     let log_smin = config.sigma_bounds.0.ln();
     let log_smax = config.sigma_bounds.1.ln();
 
-    let n_workers = if y.len() < 8_192 {
+    let n_workers = if part.n < 8_192 {
         1
     } else {
         inner_threads.max(1)
@@ -2044,7 +2525,7 @@ fn run_bfgs_polish(
 
     let mut eval = |th: &[f64], g_out: &mut [f64]| -> Option<f64> {
         eval_nll_ws(
-            y, regimes, x, w, th, config, eta_off, log_smin, log_smax, &mut pool, g_out,
+            part, th, config, eta_off, log_smin, log_smax, &mut pool, g_out,
         )
     };
 
@@ -2201,10 +2682,7 @@ fn run_bfgs_polish(
 /// Optional safeguarded damped Newton-Raphson polish if BFGS stopped with residual gradient above `grad_tol`.
 #[allow(clippy::too_many_arguments)]
 fn newton_polish_if_needed(
-    y: &[f64],
-    regimes: &[ObsRegime],
-    x: &Matrix,
-    w: &Matrix,
+    part: &PartitionedData,
     initial: PolishOutcome,
     config: &AldvmmConfig,
 ) -> QalyResult<PolishOutcome> {
@@ -2223,11 +2701,11 @@ fn newton_polish_if_needed(
     }
 
     let k = theta.len();
-    let eta_off = config.n_components * x.cols();
+    let eta_off = config.n_components * part.p;
     let log_smin = config.sigma_bounds.0.ln();
     let log_smax = config.sigma_bounds.1.ln();
     let n_threads = config.effective_threads();
-    let n_workers = if y.len() < 8_192 { 1 } else { n_threads };
+    let n_workers = if part.n < 8_192 { 1 } else { n_threads };
     let mut pool = vec![LlGradWorkspace::new(config.n_components, k); n_workers];
     let mut h_reg = vec![0.0_f64; k * k];
     let mut step = vec![0.0_f64; k];
@@ -2249,7 +2727,7 @@ fn newton_polish_if_needed(
                 converged: true,
             });
         }
-        let h_info = compute_observed_information(y, regimes, x, w, &theta, config)?;
+        let h_info = compute_observed_information(part, &theta, config)?;
         let mut accepted = false;
         for &damp in &[0.0, 1e-8, 1e-6, 1e-4, 1e-2] {
             h_reg.copy_from_slice(h_info.as_slice());
@@ -2270,8 +2748,8 @@ fn newton_polish_if_needed(
                 trial.copy_from_slice(&theta);
                 axpy_unrolled4(alpha, &step, &mut trial);
                 if within_sigma_bounds(&trial, eta_off, config.n_components, log_smin, log_smax) {
-                    if let Ok(ll_new) = eval_ll_grad_with_pool(
-                        y, regimes, x, w, &trial, config, &mut pool, &mut g_new,
+                    if let Ok(ll_new) = eval_ll_grad_partitioned_with_pool(
+                        part, &trial, config, &mut pool, &mut g_new,
                     ) {
                         if ll_new >= ll - 1e-12 && (ll_new > ll || norm_inf(&g_new) < g_inf) {
                             theta.copy_from_slice(&trial);
@@ -2376,10 +2854,7 @@ fn canonicalize_params(params: &AldvmmParams, x: &Matrix) -> AldvmmParams {
 /// differences of the exact analytical gradient (`h_j = eps^{1/3} * max(1, |theta_j|)`),
 /// symmetrized as `0.5 * (H_tilde + H_tilde^T)`.
 fn compute_observed_information(
-    y: &[f64],
-    regimes: &[ObsRegime],
-    x: &Matrix,
-    w: &Matrix,
+    part: &PartitionedData,
     theta: &[f64],
     config: &AldvmmConfig,
 ) -> QalyResult<Matrix> {
@@ -2396,37 +2871,11 @@ fn compute_observed_information(
         let h_j = eps_cbrt * theta[j].abs().max(1.0);
         let orig = th_work[j];
         th_work[j] = orig + h_j;
-        let _ = eval_ll_grad_chunk_ws(
-            0,
-            y.len(),
-            y,
-            regimes,
-            x.as_slice(),
-            w.as_slice(),
-            x.cols(),
-            w.cols(),
-            config.n_components,
-            th_work,
-            config,
-            ws,
-        )?;
+        let _ = eval_ll_grad_partitioned_chunk_ws(0, part.n, part, th_work, config, ws)?;
         g_plus.copy_from_slice(&ws.grad_local[..k]);
 
         th_work[j] = orig - h_j;
-        let _ = eval_ll_grad_chunk_ws(
-            0,
-            y.len(),
-            y,
-            regimes,
-            x.as_slice(),
-            w.as_slice(),
-            x.cols(),
-            w.cols(),
-            config.n_components,
-            th_work,
-            config,
-            ws,
-        )?;
+        let _ = eval_ll_grad_partitioned_chunk_ws(0, part.n, part, th_work, config, ws)?;
         g_minus.copy_from_slice(&ws.grad_local[..k]);
         th_work[j] = orig;
 
@@ -2504,34 +2953,38 @@ fn compute_observed_information(
 }
 
 /// Computes the outer product of per-observation score vectors `J = sum_i s_i s_i^T` (`K x K`),
-/// posterior responsibility matrix `Gamma` (`N x C`), and sample-average component shares,
-/// parallelized across `std::thread::scope` chunks for large `N`.
+/// posterior responsibility matrix `Gamma` (`N x C` in original row order), and sample-average
+/// component shares over [`PartitionedData`] with fused softmax and branchless regime loops.
 fn compute_opg_and_posteriors(
-    y: &[f64],
-    regimes: &[ObsRegime],
-    x: &Matrix,
-    w: &Matrix,
+    part: &PartitionedData,
     theta: &[f64],
     config: &AldvmmConfig,
 ) -> QalyResult<(Matrix, Matrix, Vec<f64>)> {
-    let n = y.len();
-    let p = x.cols();
-    let q = w.cols();
+    let n = part.n;
+    let p = part.p;
+    let q = part.q;
     let c_count = config.n_components;
     let k = theta.len();
     let eta_off = c_count * p;
     let delta_off = eta_off + c_count;
+    let delta_slice = &theta[delta_off..];
     let psi1 = config.lower_limit.unwrap_or(f64::NEG_INFINITY);
     let psi2 = config.upper_gap_limit;
-    let x_data = x.as_slice();
-    let w_data = w.as_slice();
+    let lo_end = part.lo_end();
+    let in_end = part.in_end();
+    let y_data = &part.y;
+    let x_data = &part.x_data;
+    let w_data = &part.w_data;
 
     let mut inv_sigmas = vec![0.0_f64; c_count];
+    let mut neg_eta_const = vec![0.0_f64; c_count];
     for c in 0..c_count {
-        inv_sigmas[c] = (-theta[eta_off + c]).exp();
+        let eta = theta[eta_off + c];
+        inv_sigmas[c] = (-eta).exp();
+        neg_eta_const[c] = -eta - HALF_LN_2PI;
     }
 
-    let mut posteriors = vec![0.0_f64; n * c_count];
+    let mut post_part = vec![0.0_f64; n * c_count];
     let n_threads = config.effective_threads();
 
     let eval_opg_slice =
@@ -2539,101 +2992,146 @@ fn compute_opg_and_posteriors(
             let mut opg_local = vec![0.0_f64; k * k];
             let mut share_acc = vec![NeumaierSum::new(); c_count];
             let mut nu = vec![0.0_f64; c_count];
-            let mut log_pi = vec![0.0_f64; c_count];
             let mut pi = vec![0.0_f64; c_count];
-            let mut log_f = vec![0.0_f64; c_count];
             let mut d_mu = vec![0.0_f64; c_count];
             let mut d_eta = vec![0.0_f64; c_count];
             let mut log_joint = vec![0.0_f64; c_count];
+            let mut gamma_buf = vec![0.0_f64; c_count];
             let mut s_i = vec![0.0_f64; k];
 
-            for i in start..end {
+            let accum_row = |i: usize,
+                             xi: &[f64],
+                             wi: &[f64],
+                             pi_v: &[f64],
+                             gamma_v: &[f64],
+                             d_mu_v: &[f64],
+                             d_eta_v: &[f64],
+                             post_buf: &mut [f64],
+                             sh_acc: &mut [NeumaierSum],
+                             s_vec: &mut [f64],
+                             opg_buf: &mut [f64]| {
                 let local_row = i - start;
-                let xi = &x_data[i * p..(i + 1) * p];
-                let wi = &w_data[i * q..(i + 1) * q];
-                let yi = y[i];
-                let regime = regimes[i];
-
-                if c_count == 1 {
-                    log_pi[0] = 0.0;
-                    pi[0] = 1.0;
-                } else {
-                    for m in 0..(c_count - 1) {
-                        nu[m] =
-                            dot_unrolled4(wi, &theta[delta_off + m * q..delta_off + (m + 1) * q]);
+                for c in 0..c_count {
+                    let gamma = gamma_v[c];
+                    post_buf[local_row * c_count + c] = gamma;
+                    sh_acc[c].add(gamma);
+                    let g_mu = gamma * d_mu_v[c];
+                    let b_off = c * p;
+                    for j in 0..p {
+                        s_vec[b_off + j] = g_mu * xi[j];
                     }
-                    nu[c_count - 1] = 0.0;
-                    let lse_nu = log_sum_exp_small(&nu)?;
-                    if !lse_nu.is_finite() {
-                        return Err(QalyError::NonFiniteValue {
-                            context: "compute_opg_and_posteriors(lse_nu)",
-                        });
-                    }
-                    for c in 0..c_count {
-                        log_pi[c] = nu[c] - lse_nu;
-                        pi[c] = log_pi[c].exp();
+                    s_vec[eta_off + c] = gamma * d_eta_v[c];
+                    if c + 1 < c_count {
+                        let diff = gamma - pi_v[c];
+                        let d_off = delta_off + c * q;
+                        for j in 0..q {
+                            s_vec[d_off + j] = diff * wi[j];
+                        }
                     }
                 }
+                for a in 0..k {
+                    let sa = s_vec[a];
+                    if sa != 0.0 {
+                        axpy_unrolled4(sa, &s_vec[a..k], &mut opg_buf[a * k + a..a * k + k]);
+                    }
+                }
+            };
 
+            let r_lo_s = start.min(lo_end);
+            let r_lo_e = end.min(lo_end);
+            for i in r_lo_s..r_lo_e {
+                let xi = &x_data[i * p..(i + 1) * p];
+                let wi = &w_data[i * q..(i + 1) * q];
+                let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut nu, &mut pi)?;
                 for c in 0..c_count {
                     let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
                     let inv_s = inv_sigmas[c];
-                    match regime {
-                        ObsRegime::Lower => {
-                            let z1 = (psi1 - mu) * inv_s;
-                            let (lf, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
-                            log_f[c] = lf;
-                            d_mu[c] = -lam * inv_s;
-                            d_eta[c] = -z1 * lam;
-                        }
-                        ObsRegime::Interior => {
-                            let z = (yi - mu) * inv_s;
-                            log_f[c] = -theta[eta_off + c] - HALF_LN_2PI - 0.5 * z * z;
-                            d_mu[c] = z * inv_s;
-                            d_eta[c] = z * z - 1.0;
-                        }
-                        ObsRegime::Upper => {
-                            let z2 = (psi2 - mu) * inv_s;
-                            let (lf, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
-                            log_f[c] = lf;
-                            d_mu[c] = lam * inv_s;
-                            d_eta[c] = z2 * lam;
-                        }
-                    }
-                    log_joint[c] = log_pi[c] + log_f[c];
+                    let z1 = (psi1 - mu) * inv_s;
+                    let (lf, lam) = log_norm_cdf_and_inv_mills_lower(z1)?;
+                    d_mu[c] = -lam * inv_s;
+                    d_eta[c] = -z1 * lam;
+                    let nu_c = if c + 1 < c_count { nu[c] } else { 0.0 };
+                    log_joint[c] = (nu_c - lse_nu) + lf;
                 }
+                let _ = softmax_and_lse_small(&log_joint[..c_count], &mut gamma_buf[..c_count])?;
+                accum_row(
+                    i,
+                    xi,
+                    wi,
+                    &pi,
+                    &gamma_buf,
+                    &d_mu,
+                    &d_eta,
+                    post_out,
+                    &mut share_acc,
+                    &mut s_i,
+                    &mut opg_local,
+                );
+            }
 
-                let ell_i = log_sum_exp_small(&log_joint)?;
-                s_i.fill(0.0);
+            let r_in_s = start.max(lo_end).min(in_end);
+            let r_in_e = end.max(lo_end).min(in_end);
+            for i in r_in_s..r_in_e {
+                let xi = &x_data[i * p..(i + 1) * p];
+                let wi = &w_data[i * q..(i + 1) * q];
+                let yi = y_data[i];
+                let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut nu, &mut pi)?;
                 for c in 0..c_count {
-                    let gamma = (log_joint[c] - ell_i).exp();
-                    post_out[local_row * c_count + c] = gamma;
-                    share_acc[c].add(gamma);
-
-                    if gamma > 0.0 {
-                        let g_mu = gamma * d_mu[c];
-                        let b_off = c * p;
-                        for j in 0..p {
-                            s_i[b_off + j] = g_mu * xi[j];
-                        }
-                        s_i[eta_off + c] = gamma * d_eta[c];
-                    }
-                    if c + 1 < c_count {
-                        let diff = gamma - pi[c];
-                        let d_off = delta_off + c * q;
-                        for j in 0..q {
-                            s_i[d_off + j] = diff * wi[j];
-                        }
-                    }
+                    let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+                    let inv_s = inv_sigmas[c];
+                    let z = (yi - mu) * inv_s;
+                    let z2 = z * z;
+                    d_mu[c] = z * inv_s;
+                    d_eta[c] = z2 - 1.0;
+                    let nu_c = if c + 1 < c_count { nu[c] } else { 0.0 };
+                    log_joint[c] = (nu_c - lse_nu) + (neg_eta_const[c] - 0.5 * z2);
                 }
+                let _ = softmax_and_lse_small(&log_joint[..c_count], &mut gamma_buf[..c_count])?;
+                accum_row(
+                    i,
+                    xi,
+                    wi,
+                    &pi,
+                    &gamma_buf,
+                    &d_mu,
+                    &d_eta,
+                    post_out,
+                    &mut share_acc,
+                    &mut s_i,
+                    &mut opg_local,
+                );
+            }
 
-                // 4x-unrolled upper-triangle rank-1 accumulation s_i s_i^T
-                for a in 0..k {
-                    let sa = s_i[a];
-                    if sa != 0.0 {
-                        axpy_unrolled4(sa, &s_i[a..k], &mut opg_local[a * k + a..a * k + k]);
-                    }
+            let r_hi_s = start.max(in_end);
+            let r_hi_e = end.max(in_end);
+            for i in r_hi_s..r_hi_e {
+                let xi = &x_data[i * p..(i + 1) * p];
+                let wi = &w_data[i * q..(i + 1) * q];
+                let lse_nu = eval_mixing_probs(wi, delta_slice, q, c_count, &mut nu, &mut pi)?;
+                for c in 0..c_count {
+                    let mu = dot_unrolled4(xi, &theta[c * p..(c + 1) * p]);
+                    let inv_s = inv_sigmas[c];
+                    let z2 = (psi2 - mu) * inv_s;
+                    let (lf, lam) = log_norm_sf_and_inv_mills_upper(z2)?;
+                    d_mu[c] = lam * inv_s;
+                    d_eta[c] = z2 * lam;
+                    let nu_c = if c + 1 < c_count { nu[c] } else { 0.0 };
+                    log_joint[c] = (nu_c - lse_nu) + lf;
                 }
+                let _ = softmax_and_lse_small(&log_joint[..c_count], &mut gamma_buf[..c_count])?;
+                accum_row(
+                    i,
+                    xi,
+                    wi,
+                    &pi,
+                    &gamma_buf,
+                    &d_mu,
+                    &d_eta,
+                    post_out,
+                    &mut share_acc,
+                    &mut s_i,
+                    &mut opg_local,
+                );
             }
 
             let share_sums = share_acc.into_iter().map(|acc| acc.total()).collect();
@@ -2644,7 +3142,7 @@ fn compute_opg_and_posteriors(
     let mut total_shares = vec![NeumaierSum::new(); c_count];
 
     if n < 2_048 || n_threads <= 1 {
-        let (opg_l, sh_l) = eval_opg_slice(0, n, &mut posteriors)?;
+        let (opg_l, sh_l) = eval_opg_slice(0, n, &mut post_part)?;
         opg = opg_l;
         for c in 0..c_count {
             total_shares[c].add(sh_l[c]);
@@ -2653,7 +3151,7 @@ fn compute_opg_and_posteriors(
         let chunk_rows = n.div_ceil(n_threads);
         let parts: Vec<QalyResult<(Vec<f64>, Vec<f64>)>> = std::thread::scope(|s| {
             let mut handles = Vec::new();
-            for (c_idx, post_chunk) in posteriors.chunks_mut(chunk_rows * c_count).enumerate() {
+            for (c_idx, post_chunk) in post_part.chunks_mut(chunk_rows * c_count).enumerate() {
                 let st = c_idx * chunk_rows;
                 let en = (st + chunk_rows).min(n);
                 handles.push(s.spawn(move || eval_opg_slice(st, en, post_chunk)));
@@ -2669,8 +3167,8 @@ fn compute_opg_and_posteriors(
                 })
                 .collect()
         });
-        for part in parts {
-            let (opg_l, sh_l) = part?;
+        for p_res in parts {
+            let (opg_l, sh_l) = p_res?;
             axpy_unrolled4(1.0, &opg_l, &mut opg);
             for c in 0..c_count {
                 total_shares[c].add(sh_l[c]);
@@ -2682,6 +3180,13 @@ fn compute_opg_and_posteriors(
         for b in 0..a {
             opg[a * k + b] = opg[b * k + a];
         }
+    }
+
+    // Restore posterior responsibilities to original caller row ordering.
+    let mut posteriors = vec![0.0_f64; n * c_count];
+    for (p_idx, &orig_i) in part.orig_indices.iter().enumerate() {
+        posteriors[orig_i * c_count..(orig_i + 1) * c_count]
+            .copy_from_slice(&post_part[p_idx * c_count..(p_idx + 1) * c_count]);
     }
 
     let shares: Vec<f64> = total_shares
@@ -3074,6 +3579,7 @@ pub fn fit_aldvmm(
     }
 
     let regimes = classify_observations(y, config)?;
+    let part = PartitionedData::from_matrices(y, &regimes, x, w);
     let n_threads = config.effective_threads();
 
     struct RestartOutcome {
@@ -3089,8 +3595,8 @@ pub fn fit_aldvmm(
     let run_single_restart = |r: usize, inner_threads: usize| -> QalyResult<RestartOutcome> {
         let theta_init = build_initial_theta(y, x, w, config, r)?;
         let (theta_em, _ll_em, em_iters) =
-            run_em_warm_start(y, &regimes, x, w, theta_init, config, inner_threads)?;
-        let polished = run_bfgs_polish(y, &regimes, x, w, theta_em, config, inner_threads)?;
+            run_em_warm_start(&part, theta_init, config, inner_threads)?;
+        let polished = run_bfgs_polish(&part, theta_em, config, inner_threads)?;
         Ok(RestartOutcome {
             restart_idx: r,
             theta: polished.theta,
@@ -3177,10 +3683,7 @@ pub fn fit_aldvmm(
 
     // Safeguarded Newton polish on the winning restart if BFGS left gradient above tolerance.
     let newton_out = newton_polish_if_needed(
-        y,
-        &regimes,
-        x,
-        w,
+        &part,
         PolishOutcome {
             theta: winner.theta,
             ll: winner.ll,
@@ -3200,7 +3703,7 @@ pub fn fit_aldvmm(
     let params = canonicalize_params(&raw_params, x);
     let theta_canon = params.pack();
     let (ll_canon, grad_canon) =
-        eval_ll_grad_internal(y, &regimes, x, w, &theta_canon, config, n_threads)?;
+        eval_ll_grad_partitioned_internal(&part, &theta_canon, config, n_threads)?;
     let log_likelihood = if ll_canon.is_finite() {
         ll_canon
     } else {
@@ -3214,13 +3717,13 @@ pub fn fit_aldvmm(
     let converged = newton_out.converged || (winner.converged && grad_inf_norm < 1e-5);
 
     // Observed information H, inverse H^{-1}, OPG meat J, sandwich covariances.
-    let h_obs = compute_observed_information(y, &regimes, x, w, &theta_canon, config)?;
+    let h_obs = compute_observed_information(&part, &theta_canon, config)?;
     let mut vcov_hessian = h_obs.invert_lu()?;
     symmetrize_square(&mut vcov_hessian);
     let hessian_cond_est = h_obs.condition_number_1(&vcov_hessian)?;
 
     let (j_meat, posterior_probs, component_shares) =
-        compute_opg_and_posteriors(y, &regimes, x, w, &theta_canon, config)?;
+        compute_opg_and_posteriors(&part, &theta_canon, config)?;
     let vcov_opg = j_meat.invert_lu().ok().map(|mut m| {
         symmetrize_square(&mut m);
         m
