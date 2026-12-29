@@ -1,0 +1,86 @@
+{
+  "seed": 42,
+  "dgp": {
+    "n_components": 3,
+    "lower_limit": -0.573,
+    "upper_gap_limit": 0.943,
+    "full_health_value": 1.0,
+    "betas": [
+      [
+        -0.2,
+        -0.18,
+        -0.12,
+        0.08
+      ],
+      [
+        0.45,
+        -0.1,
+        -0.07,
+        0.05
+      ],
+      [
+        0.9,
+        -0.05,
+        -0.03,
+        0.02
+      ]
+    ],
+    "sigmas": [
+      0.22,
+      0.14,
+      0.08
+    ],
+    "deltas": [
+      [
+        -0.85,
+        0.55,
+        -0.35
+      ],
+      [
+        -0.1,
+        0.25,
+        -0.15
+      ]
+    ]
+  },
+  "parity_csv": {
+    "rows": 2000,
+    "bytes": 139314,
+    "n_lower": 33,
+    "n_interior": 1610,
+    "n_full_health": 357,
+    "mean_y": 0.5671999238873527,
+    "class_shares": [
+      0.1665,
+      0.3735,
+      0.46
+    ]
+  },
+  "scale_csv": {
+    "rows": 25000,
+    "bytes": 1740373,
+    "n_lower": 406,
+    "n_interior": 20330,
+    "n_full_health": 4264,
+    "mean_y": 0.563922367122432,
+    "class_shares": [
+      0.16936,
+      0.37348,
+      0.45716
+    ]
+  },
+  "daly_20x50_csv": {
+    "rows": 1000,
+    "bytes": 121029,
+    "n_ages": 20,
+    "n_causes": 50,
+    "calibrated_from": [
+      "cdc_usaleep_real.csv (n=20000, mean_e0=78.776)",
+      "cdc_places_acs_real.csv (n=18853, med_prev=0.1390, med_rel_se=0.2500)"
+    ]
+  },
+  "eq5d_states_csv": {
+    "rows": 3125,
+    "bytes": 50021
+  }
+}

@@ -1,0 +1,7 @@
+/target
+benchmarks/data/*.csv
+*.log
+.prompts/
+__pycache__/
+*.pyc
+.DS_Store

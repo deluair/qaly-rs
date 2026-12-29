@@ -1,0 +1,15 @@
+[package]
+name = "qaly-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-dependency CLI for qaly-core (EQ-5D-5L, ALDVMM MLE, and GBD YLL/YLD/DALY)"
+repository.workspace = true
+
+[[bin]]
+name = "qaly"
+path = "src/main.rs"
+
+[dependencies]
+qaly-core = { path = "../qaly-core" }
