@@ -14,7 +14,7 @@ Health-state utility distributions break standard regression estimators. EQ-5D-5
 - left-skewness, multimodality across severity clusters, and
 - worse-than-dead values bounded below by $\Psi_1 < 0$ (e.g., $-0.573$ US, $-0.285$ UK, $-0.661$ Germany).
 
-OLS produces biased predictions outside the feasible support and fails to capture the gap jump at full health; single-component Tobit cannot separate healthy and severely impaired sub-populations. On the empirical parity dataset (`N = 2,000`), a 3-component ALDVMM achieves $\ell = -959.68$ versus native Stata `tobit` $\ell = -1{,}411.08$ ($\Delta\ell = +451.40$).
+OLS produces biased predictions outside the feasible support and fails to capture the gap jump at full health; single-component Tobit cannot separate healthy and severely impaired sub-populations. On the empirical parity dataset (`parity.csv`, $N = 2{,}000$), a 3-component ALDVMM achieves $\ell = -959.68$ versus native StataNow `tobit` $\ell = -1{,}411.08$ ($\Delta\ell = +451.40$).
 
 Meanwhile, reproducible HTA submissions (NICE, ICER) and national GBD pipelines routinely suffer from dependency drift across BLAS/LAPACK builds, Python virtual environments, R package versions, and proprietary Stata licenses. `qaly-rs` eliminates that dependency surface:
 
@@ -28,7 +28,7 @@ Meanwhile, reproducible HTA submissions (NICE, ICER) and national GBD pipelines 
 
 ## Live Measured Benchmarks
 
-All figures below are copied directly from [`benchmarks/results.json`](benchmarks/results.json) (`measured_at_utc: 2026-12-29T05:30:16Z`) and [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json). No numbers are extrapolated or fabricated.
+All figures below are copied directly from [`benchmarks/results.json`](benchmarks/results.json) (`measured_at_utc: 2026-12-29T10:48:45Z`; diagnostics exit codes: `primary_rc: 0`, `r_rc: 0`, `stata_rc: 0`, `m4_rc: 0`, `ms5_rc: 0`) and [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json). No numbers are extrapolated or fabricated.
 
 ### A. Cross-Architecture & Cross-Engine Scale Benchmark (`scale.csv`)
 
@@ -36,38 +36,42 @@ Workload: **3-component ALDVMM MLE**, $N = 25{,}000$, $p = 4$, $q = 3$, $K = 21$
 
 | Host | Engine | Threads | Warm Runs (ms) | Warm Median (ms) | Cold (ms) | I/O (ms) | Same-Host Speedup |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`mm4`** (Mac Mini M4) | Rust `qaly` | 10 | `[1351.28, 1402.34, 1467.12]` | **1,402.34** | 1,187.19 | 35.56 | **16.57x** vs. StataNow |
-| **`mm4`** (Mac Mini M4) | StataNow 19.5 SE | SE | `[23240]` (1 full run¹) | 23,240 | — | — | baseline |
-| **`m4`** (MacBook Air M4) | Rust `qaly` | 10 | `[953.96, 934.74, 967.76]` | **953.96** | 943.03 | 15.79 | **4.08x** vs. Python |
-| **`m4`** (MacBook Air M4) | Python 3.12.13 NumPy/SciPy | BLAS | `[3899.62, 3891.94, 3895.64]` | 3,895.64 | 3,902.28 | 2.66 | baseline (303.94 MB RSS) |
-| **`ms5`** (Apple Silicon) | Rust `qaly` | 18 | `[505.12, 478.69, 486.45]` | **486.45** | 520.64 | 14.95 | — (Rust only) |
-| **`b2`** (Ryzen 7 6800H, 8C/16T) | Rust `qaly`² | 16 / 1 | — | **1,082.74** / 7,053.76 | 1,075.77 | — | **8.34x** / **1.28x** vs. Python |
-| **`b2`** (Ryzen 7 6800H, 8C/16T) | Python 3.12.3 NumPy/SciPy | BLAS | `[9486.02, 8368.12, 9028.50]` | 9,028.50 | 9,493.32 | 7.30 | baseline (231.08 MB RSS) |
+| **`mm4`** (Mac Mini M4) | Rust `qaly` | 10 | `[2231.33, 1962.14, 1757.05]` | **1,962.14** | 2,013.59 | 20.85 | **13.27x** vs. StataNow |
+| **`mm4`** (Mac Mini M4) | StataNow 19.5 SE¹ | SE | `[26044]` (1 full run) | 26,044 | — | — | baseline |
+| **`m5`** (MacBook Air M5) | Rust `qaly` | 10 | `[1126.54, 1077.35, 1109.24]` | **1,109.24** | 1,070.38 | 14.97 | **5.93x** vs. R 4.6.2 |
+| **`m5`** (MacBook Air M5) | R 4.6.2 (2026-10-29)² | 1 | `[6963, 6575, 6373]` | 6,575 | 6,967 | 4.00 | baseline |
+| **`m4`** (MacBook Air M4) | Rust `qaly` | 10 | `[1416.81, 2014.50, 1820.09]` | **1,820.09** | 1,668.80 | 16.51 | **2.23x** vs. Python |
+| **`m4`** (MacBook Air M4) | Python 3.12.13 NumPy/SciPy³ | BLAS | `[4154.84, 4047.01, 4056.56]` | 4,056.56 | 4,158.01 | 3.17 | baseline (312.31 MB RSS) |
+| **`ms5`** (Apple Silicon) | Rust `qaly` | 18 | `[606.41, 744.67, 599.83]` | **606.41** | 675.39 | 18.60 | — (Rust only) |
+| **`b2`** (AMD Ryzen 7 6800H, 8C/16T) | Rust `qaly`⁴ | 16 / 1 | — | **1,064.05** / 6,951.48 | 1,072.56 | — | **7.26x** / **1.11x** vs. Python |
+| **`b2`** (AMD Ryzen 7 6800H, 8C/16T) | Python 3.12.3 NumPy/SciPy | BLAS | `[11113.56, 7727.95, 7622.39]` | 7,727.95 | 11,121.28 | 7.72 | baseline (231.63 MB RSS) |
 
-¹ *StataNow 19.5 SE ran 1 full $N = 25{,}000$, 5-restart iteration (no row cap) to stay well within its 60s timeout. Additional `mm4` StataNow 19.5 SE timings in `benchmarks/results.json`: `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) = **1,421 ms** (`ll = -959.680165937153`, vs. native `tobit` `ll = -1411.078238185244`, $\Delta\ell = +451.40$); EQ-5D-5L 3,125 states × 3 countries = **4 ms** (runs `[4, 3, 4]`); GBD 20×50 DALY + 10,000 MC UIs (all 213 series) = **2,682 ms** (runs `[2784, 2682, 2669]`).*
+¹ *StataNow 19.5 SE (`mm4`) ran 1 full $N = 25{,}000$, 5-restart iteration (no row cap) and reported `converged: false` on `scale.csv` despite reaching `grad_inf_norm = 3.09e-11` and matching Rust $\hat{\boldsymbol{\theta}}$ to `2.498e-16`. Additional `mm4` StataNow 19.5 SE timings in `benchmarks/results.json`: `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) = **2,000 ms** (`ll = -959.680165937153`, vs. native `tobit` `ll = -1411.078238185244`, $\Delta\ell = +451.40$); EQ-5D-5L 3,125 states × 3 countries = **3 ms** (runs `[3, 4, 3]`); GBD 20×50 DALY + 10,000 MC UIs (all 213 series) = **2,816 ms** (runs `[2671, 2821, 2816]`).*
 
-² *In `benchmarks/results.json`, `rust_b2` and `rust_parity` are `null`; the `b2` Rust timings above come directly from [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), which pairs with the bit-for-bit identical `python_b2` run (`parity = 736.4946239977144 ms`, `scale = 9028.499211999588 ms`, `eq5d = 0.7087019912432879 ms`, `daly = 801.2469469977077 ms`, `usaleep = 2728.2438540132716 ms`, `places = 15.593454998452216 ms`).*
+² *R 4.6.2 (`m5`) additional timings in `benchmarks/results.json`: `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) = **600 ms** (`cold_ms = 609`, `io_ms = 9.0`, `ll = -959.680165937153`); EQ-5D-5L 3,125 states × 3 countries = **1 ms** (runs `[2, 1, 0]`); GBD 20×50 DALY + 10,000 MC UIs (all 213 series) = **1,052 ms** (1 run).*
 
-> **Missing / Skipped Fleet Slots (`benchmarks/results.json`):** `r_m5` and `rust_m5` are `null` (`diagnostics.r_rc = -1`). The automated rsync push to `m5` failed (`benchmarks/.bench_stata.do.*: open (2) in /Users/ratna: No such file or directory`), so R 4.6.2 (`benchmarks/bench_r.R`) did not run in this aggregation cycle. No R timing is reported or extrapolated here.
+³ *Python 3.12.13 (`m4`) reported `converged: false` on `scale.csv` (`grad_inf_norm = 1.98e-8`, just above SciPy's `1e-8` threshold) and `parity.csv` (`grad_inf_norm = 2.69e-8`), while matching Rust $\hat{\boldsymbol{\theta}}$ to `3.388e-13` and $\ell$ to `3.638e-12` on `scale.csv`.*
+
+⁴ *In `benchmarks/results.json`, `rust_b2` and `rust_parity` are `null`; the `b2` Rust timings above come directly from [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), which pairs with the exact same `python_b2` run (identical to full float precision: `parity = 774.157681997167 ms`, `scale = 7727.945510996506 ms`, `eq5d = 0.6578119937330484 ms`, `daly = 741.4833320071921 ms`, `usaleep = 2734.5826600212604 ms`, `places = 14.812248991802335 ms`).*
 
 ### B. Full 6-Workload Same-Host Suite on `b2` (AMD Ryzen 7 6800H, 8C/16T)
 
 Source: [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json) paired with `python_b2` in [`benchmarks/results.json`](benchmarks/results.json). Every workload runs identical algorithms, restart counts, comorbidity attribution, and 213-series quantile summaries.
 
-| Workload | Rust Multi-Core (ms) | Rust 1-Thread (ms) | Python 3.12 NumPy/SciPy (ms) | Speedup (Multi / 1T) | Rust RSS (MB) |
+| Workload | Rust Multi-Core (ms) | Rust 1-Thread (ms) | Python 3.12.3 NumPy/SciPy (ms) | Speedup (Multi / 1T) | Rust RSS (MB) |
 |---|---:|---:|---:|---:|---:|
-| ALDVMM `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) | **135.86** | — | 736.49 | **5.42x** | 14.50 |
-| ALDVMM `scale.csv` ($N=25{,}000$, $C=3$, 5 restarts) | **1,082.74** | 7,053.76 | 9,028.50 | **8.34x** / **1.28x** | 28.49 |
-| EQ-5D-5L 3,125 canonical states (US, UK, DE) | **0.208** | — | 0.709 | **3.41x** | 14.50 |
-| GBD 20×50 DALY + 10,000 MC UIs (all 213 series) | **128.80** | 866.75 | 801.25 | **6.22x** / **0.92x** | 36.25 |
-| Real CDC USALEEP (20,000 tracts × 10,000 MC draws) | **363.91** | — | 2,728.24 | **7.50x** | 14.50 |
-| Real CDC PLACES/ACS (19,966 rows + 10,000 MC draws) | **15.42** | — | 15.59 | **1.01x** | 14.50 |
+| ALDVMM `parity.csv` ($N=2{,}000$, $C=3$, 5 restarts) | **134.57** | — | 774.16 | **5.75x** | 14.50 |
+| ALDVMM `scale.csv` ($N=25{,}000$, $C=3$, 5 restarts) | **1,064.05** | 6,951.48 | 7,727.95 | **7.26x** / **1.11x** | 27.25 |
+| EQ-5D-5L 3,125 canonical states (US, UK, DE) | **0.216** | — | 0.658 | **3.04x** | 14.63 |
+| GBD 20×50 DALY + 10,000 MC UIs (all 213 series) | **150.01** | 868.12 | 741.48 | **4.94x** / **0.85x** | 36.14 |
+| Real CDC USALEEP (20,000 tracts × 10,000 MC draws) | **281.01** | — | 2,734.58 | **9.73x** | 14.63 |
+| Real CDC PLACES/ACS (19,966 rows + 10,000 MC draws) | **4.68** | — | 14.81 | **3.16x** | 14.63 |
 
-Peak RSS on `b2`: **231.08 MB** for Python NumPy/SciPy versus **36.25 MB** max (**6.37x** lower) and **14.50 MB** on lighter workloads (**15.94x** lower) for Rust.
+Peak RSS on `b2`: **231.63 MB** for Python NumPy/SciPy versus **36.14 MB** max (**6.41x** lower) and **14.50 MB** min (**15.97x** lower) for Rust.
 
 ### C. Empirical Public-Health Benchmark Outputs
 
-Real CDC datasets documented in [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md) (never committed verbatim when $> 500\text{ KB}$) plus the deterministic 20×50 GBD benchmark (`benchmarks/results.json`):
+Real CDC datasets documented in [`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md) (never committed verbatim when $> 500\text{ KB}$) plus the deterministic 20×50 GBD benchmark ([`benchmarks/results.json`](benchmarks/results.json)):
 
 - **CDC/NCHS USALEEP (2010–2015; 20,000 US Census tracts, 14 states):**
   mean $e_0 = 78.776$ yr ($\text{SD} = 3.970$, range $[59.9, 93.4]$, mean Chiang $\text{SE} = 1.925$ yr); GBD 2010 normative YLL gap $= 7.281$ yr. 10,000-draw MC $e_0$ 95% UI: $[78.748, 78.803]$ yr; gap 95% UI: $[7.321, 7.373]$ yr.
@@ -163,7 +167,7 @@ This compiles `target/release/qaly` using only the Rust standard library (verifi
 ./target/release/qaly score --country us --state 21231
 ./target/release/qaly ref-lt
 ./target/release/qaly aldvmm --csv benchmarks/data/parity.csv --y y --x x1,x2,x3 --components 3
-./target/release/qaly daly --csv benchmarks/data/gbd_20x50.csv --draws 10000 --threads 8
+./target/release/qaly daly --csv benchmarks/data/daly_20x50.csv --draws 10000 --threads 8
 ```
 
 ### Rust Library API Example
@@ -228,29 +232,35 @@ fn main() -> QalyResult<()> {
 }
 ```
 
-*(For a runnable end-to-end call to `fit_aldvmm` and `predict_aldvmm`, see `crates/qaly-cli/src/main.rs` and `crates/qaly-core/tests/integration_tests.rs`.)*
+*(For a runnable end-to-end call to `fit_aldvmm` and `predict_aldvmm`, see [`crates/qaly-cli/src/main.rs`](crates/qaly-cli/src/main.rs) and [`crates/qaly-core/tests/integration_tests.rs`](crates/qaly-core/tests/integration_tests.rs).)*
 
 ---
 
 ## Numerical Parity & Verification
 
-### Cross-Engine Parity Summary
+### Cross-Engine Parity Summary (Rust, Python 3.12, R 4.6.2, StataNow 19.5 SE)
 
-- **Rust vs. Python 3.12 NumPy/SciPy (`benchmarks/parity_summary.json`):** **73 / 73 checks PASSED** (`all_passed: true`).
-- **Cross-verification vs. StataNow 19.5 SE (`mm4`, `benchmarks/results.json`):** Verified independently on EQ-5D-5L, QALY AUC, abridged life tables, GBD 20×50 deterministic DALY, `parity.csv`, and `scale.csv`.
+- **Rust vs. Python 3.12.3 NumPy/SciPy (`benchmarks/parity_summary.json`):** **73 / 73 checks PASSED** (`all_passed: true`).
+- **Four-engine cross-verification (`benchmarks/results.json`):** All four engines agree well inside target tolerances across EQ-5D-5L, QALY AUC, Chiang abridged life tables, GBD 20×50 deterministic DALY, `parity.csv`, and `scale.csv`.
 
 | Check | Comparison | `max_abs_diff` | Target Tolerance | Status |
 |---|---|---:|---:|---|
-| EQ-5D-5L probes (US, UK, DE) & QALY AUC (0%, 3%) | Rust vs. Python / StataNow vs. Python | `0.0` | `<= 1e-10` | PASS |
+| EQ-5D-5L probes (US, UK, DE) & QALY AUC (0%, 3%) | Rust / R 4.6.2 / StataNow vs. Python | `0.0` | `<= 1e-10` | PASS |
 | EQ-5D-5L 3,125-state means (US / UK / DE) | Rust vs. Python | `4.996e-16` | `<= 1e-10` | PASS |
 | Abridged life table (20 groups: $e_x$ / $\text{SE}(e_x)$) | Rust vs. Python | `1.421e-14` / `1.388e-17` | `<= 1e-10` | PASS |
+| Abridged life table (20 groups: $e_x$ / $\text{SE}(e_x)$) | R 4.6.2 / StataNow vs. Python | `0.0` / `1.388e-17` | `<= 1e-10` | PASS |
 | GBD 20×50 deterministic totals / per-cause YLL & YLD | Rust vs. Python | `0.0` / `3.638e-12` | `<= 1e-10` | PASS |
-| GBD 20×50 deterministic total DALY | StataNow vs. Python | `2.328e-10` (`3.35e-16` rel.) | `<= 1e-10` | PASS |
+| GBD 20×50 deterministic total DALY | R 4.6.2 vs. Python / StataNow vs. Python | `2.328e-10` (`3.351e-16` rel.) | `<= 1e-10` rel. | PASS |
 | Real CDC USALEEP $e_0$ mean / PLACES total YLD | Rust vs. Python | `1.847e-13` / `0.0` | `<= 1e-10` | PASS |
 | ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust vs. Python | `1.137e-13` / `1.329e-11` / `2.081e-12` | `<= 1e-7` | PASS |
+| ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | R 4.6.2 vs. Python | `1.137e-12` / `8.649e-14` / `3.651e-12` | `<= 1e-7` | PASS |
 | ALDVMM `parity.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | StataNow vs. Python | `1.137e-12` / `8.704e-14` / `3.331e-12` | `<= 1e-7` | PASS |
-| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust vs. Python | `0.0` / `8.971e-14` / `2.937e-13` | `<= 1e-7` | PASS |
-| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust `mm4` vs. StataNow `mm4` | `6.003e-11` / `2.498e-16` / `4.912e-13` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`b2`) vs. Python (`b2`) | `0.0` / `8.971e-14` / `2.937e-13` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`m5`) vs. R 4.6.2 (`m5`) | `5.821e-11` / `1.110e-16` / `2.857e-13` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`mm4`) vs. StataNow (`mm4`) | `6.003e-11` / `2.498e-16` / `4.912e-13` | `<= 1e-7` | PASS |
+| ALDVMM `scale.csv` ($\ell$ / $\hat{\boldsymbol{\theta}}$ / DOF sandwich SE) | Rust (`m4`) vs. Python (`m4`) | `3.638e-12` / `3.388e-13` / `2.424e-13` | `<= 1e-7` | PASS |
+
+**Cross-architecture Rust determinism (`scale.csv` across `mm4`, `m5`, `m4`, `ms5`):** `0.0` difference on $\ell(\hat{\boldsymbol{\theta}})$, `<= 2.220e-16` on $\hat{\boldsymbol{\theta}}$, and `<= 1.646e-13` on DOF-corrected sandwich SEs (`mm4` vs. `m5` and `mm4` vs. `m4` are bit-for-bit `0.0` across all three metrics).
 
 ### Running Local CI & Parity Checks
 
@@ -276,12 +286,13 @@ python3 benchmarks/compare_parity.py
 
 ## Honest Limitations & Engineering Notes
 
-- **Where Rust wins most:** Multi-core ALDVMM MLE (**4.08x–8.34x** faster than vectorized NumPy/SciPy on the same host; **16.57x** faster than StataNow 19.5 SE on `mm4`), large-scale Monte Carlo UI propagation (**6.22x–7.50x**), and resident memory (**6.37x–15.94x** lower RSS than Python).
-- **Single-core vs. multi-core scaling:** On 1 thread, `daly_20x50_mc10k` runs in `866.75 ms` versus NumPy's `801.25 ms` (**0.92x**) because NumPy's C-level SIMD vectorized Gamma/Beta draws match scalar per-draw loops on a compact 20×50 grid; `real_places_mc10k` is near parity (`15.42 ms` vs. `15.59 ms`, **1.01x**) because 9-measure grouping and CSV overhead dominate. Enabling `std::thread::scope` turns the 20×50 workload into a **6.22x** win (`128.80 ms`) while preserving bit-exact reproducibility across thread counts.
+- **Where Rust wins most:** Multi-core ALDVMM MLE (**2.23x–7.26x** faster than vectorized NumPy/SciPy on the same host; **5.93x** faster than R 4.6.2 on `m5`; **13.27x** faster than StataNow 19.5 SE on `mm4`), large-scale Monte Carlo UI propagation (**4.94x–9.73x** vs. NumPy/SciPy), and resident memory (**6.41x–15.97x** lower RSS than Python on `b2`).
+- **Single-core vs. multi-core scaling:** On 1 thread on `b2`, `daly_20x50_mc10k` runs in `868.12 ms` versus NumPy's `741.48 ms` (**0.85x**) because NumPy's C-level SIMD vectorized Gamma/Beta draws outperform scalar per-draw loops on a compact 20×50 grid; `scale.csv` runs in `6,951.48 ms` versus BLAS-backed NumPy/SciPy's `7,727.95 ms` (**1.11x**). Enabling `std::thread::scope` across 16 threads flips these to **4.94x** (`150.01 ms`) and **7.26x** (`1,064.05 ms`), respectively, while preserving bit-exact reproducibility across thread counts.
+- **Thermal variance on fanless laptops:** On fanless `m4` (MacBook Air M4), `scale.csv` Rust warm runs ranged from `1,416.81 ms` to `2,014.50 ms` (median `1,820.09 ms`), reflecting thermal throttling compared to actively cooled `b2` and `ms5` (`[606.41, 744.67, 599.83] ms`).
 - **No BLAS/LAPACK:** Pure Rust dense LU/Cholesky excels for ALDVMM workloads where $N \gg K$ ($K \approx 20\text{--}60$ parameters) because row-wise likelihood and gradient evaluations dominate $K^3$ factorization. Very high-dimensional Hessians ($K > 500$) would favor vendor BLAS/LAPACK.
 - **Structural gap validation & exact $\Psi_2$:** Observations strictly inside the forbidden gap $(\Psi_2 + \tau, y_{\max} - \tau)$ return `QalyError::InvalidParameter` unless gap-free Tobit mode ($\Psi_2 = y_{\max}$) is explicitly configured. Discrete next-best states sitting exactly at $y_i = \Psi_2$ (e.g., US `11112` at `0.943`) are classified as Interior, matching Hernández Alava & Wailoo (2015).
 - **Non-convex mixture likelihood:** Default `--restarts 5` reliably finds the global mode on well-separated components; severely overlapping mixtures or small samples may benefit from increasing `--restarts`.
-- **Tariff coverage & pending R run:** Built-in national tariffs cover US, UK/England, and Germany (other countries require `ValueSet::custom`). The R 4.6.2 benchmark script (`benchmarks/bench_r.R`) is implemented and parity-aligned (see [`docs/AUDIT_REPORT.md`](docs/AUDIT_REPORT.md)) but was skipped in `benchmarks/results.json` due to the `m5` rsync staging error noted above.
+- **Tariff coverage & `results.json` schema note:** Built-in national tariffs cover US, UK/England, and Germany (other countries require `ValueSet::custom`). In `benchmarks/results.json`, `rust_b2` and `rust_parity` are `null`; the full 6-workload `b2` Rust timings and 73-check parity suite live in [`benchmarks/parity_summary.json`](benchmarks/parity_summary.json), paired with the exact same `python_b2` run.
 
 ---
 
@@ -299,10 +310,10 @@ qaly-rs/
 │   └── AUDIT_REPORT.md         # Stage 7 adversarial audit & fairness fixes
 ├── benchmarks/
 │   ├── bench_python.py         # Python NumPy/SciPy reference benchmark
-│   ├── bench_r.R               # R reference benchmark (pending m5 re-run)
+│   ├── bench_r.R               # R 4.6.2 reference benchmark
 │   ├── bench_stata.do          # StataNow 19.5 SE reference benchmark
 │   ├── compare_parity.py       # Automated 73-check cross-engine parity verifier
-│   ├── results.json            # Live fleet benchmark output
+│   ├── results.json            # Live fleet benchmark output (all 4 engines, rc=0)
 │   └── parity_summary.json     # Live b2 Rust-vs-Python parity & 1T/multi-core timings
 └── scripts/
     └── verify.sh               # 4-gate local CI script
